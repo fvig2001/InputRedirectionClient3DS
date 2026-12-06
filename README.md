@@ -59,33 +59,50 @@ really sent in the last second.
   Use it if a lost packet ever leaves something stuck: every packet carries the whole state, so
   the next packet of any kind also repairs it.
 
-## Bottom screen: Consolizer (cc3dsfs)
+## Consolizer (cc3dsfs): bottom screen and input relay
 
 Turn *Consolizer (cc3dsfs)* on, enter the IP address of the PC that runs cc3dsfs, and connect.
-The bottom screen then shows the picture of the target's bottom screen that cc3dsfs sends (instead of
-plain white), so you can see where to touch. Touches are forwarded as always.
+It does two things.
 
-* Without it, or whenever cc3dsfs isn't sending, the bottom screen is white.
+**1. The bottom screen shows the picture of the target's bottom screen** that cc3dsfs sends, instead of
+plain white, so you can see where to touch. Touches are forwarded as always. Without it, or whenever
+cc3dsfs isn't sending, the bottom screen is white.
+
+**2. Your inputs go through cc3dsfs instead of straight to the target** (shown on the top screen as
+*Inputs via Consolizer*). This is not optional when cc3dsfs also sends inputs to the same target: every
+packet holds the complete controller state and the target applies whichever arrives last, so two senders
+overwrite each other (buttons go on, off, on, off while you hold them). cc3dsfs merges your inputs with its
+own (buttons from both, touch/sticks from whoever uses them, motion from this 3DS) and sends one stream.
+If cc3dsfs doesn't send inputs itself, it tells this 3DS to send straight to the target as usual.
+
 * In cc3dsfs: Input Redirection menu -> *Enable Bottom Screen Mirror*, *3DS Slave IP Address* (this 3DS's
-  address) and *Bottom Image Send Time (ms)* (1 to 5000). It sends nothing until this 3DS asks for it.
+  address) and *Bottom Image Send Time (ms)* (1 to 5000). Nothing is sent until this 3DS asks for it.
 * The top screen says what is going on: contacting, no response, sending is off in cc3dsfs, this
-  3DS is not the slave IP, no 3DS video, or the picture rate.
-* Ports: this 3DS listens on UDP **4951**, cc3dsfs listens on UDP **4952**. Allow them through the PC firewall.
-* The picture is 320x240 RGB565 (153600 bytes), sent in 128 fragments. Frames with a lost fragment are
-  dropped. cc3dsfs paces the fragments to about 1.6 MB/s (at most roughly 10 pictures per second, an
-  estimate: it has not been measured on real consoles), so very small intervals are limited by the
-  Wi-Fi link, not by the setting.
+  3DS is not the slave IP, no 3DS video, and the picture rate.
+* Ports: this 3DS uses UDP **4951**, cc3dsfs uses UDP **4952**. Allow them through the PC firewall.
+* The picture is 320x240 RGB565 (153600 bytes) in 128 fragments, sent at about 0.8 MB/s, so a picture
+  takes about 0.2 s: very small intervals are limited by that, not by the setting. A 3DS drops datagrams
+  that arrive too fast, so it asks cc3dsfs for the missing ones ("repairs" on screen) and cc3dsfs waits a
+  moment before the next picture. At 10% packet loss in the PC tests nearly all pictures still arrive.
 * The Consolizer IP must be the address the PC sends from (the one this 3DS can reach it at).
 
-Protocol: `source/mirror_proto.h` (identical to `include/BottomMirrorProtocol.h` in the cc3dsfs patch).
+The counters on the connected screen help to see where a problem is: *total / failed / busy* count packets
+leaving this console (failed = the socket reported an error, busy = it was full and the packet is retried),
+*rx / pictures / repairs* count what comes from cc3dsfs.
+
+Protocol: `source/mirror_proto.h` (identical to `include/BottomMirrorProtocol.h` in the cc3dsfs branch).
 
 ## Circle Pad Pro / New 3DS
 
 * **New 3DS / New 2DS XL:** ZL, ZR and the C-Stick are built in and always sent.
 * **Old 3DS / 2DS:** the app starts the `ir:rst` service itself (libctru only does this on
-  New 3DS). That makes the console poll an attached Circle Pad Pro / Loopy-style board over
-  infrared, so its ZL, ZR and right stick are read and sent. The status line shows
-  *connected* once the board looks alive, otherwise *enabled, not detected*.
+  New 3DS). That makes the console talk to an attached Circle Pad Pro / Loopy-style board over
+  infrared, so its ZL, ZR and right stick are read and sent. The link is made when the service starts, so
+  until a Circle Pad Pro answers, the service is restarted every 3 seconds, so that one attached after the
+  app started can be picked up. (This is untested on hardware: if it doesn't work, attach the Circle Pad Pro
+  before starting the app and tell me what the C-Stick line shows.)
+  The status says *connected* once the console reports data from it ("searching" before that), and a line
+  with the live C-Stick values and ZL/ZR state shows what is being read.
 
 ZL/ZR/C-Stick travel in the `cpp` word of the packet: header byte `0x81`, ZR = bit 9, ZL = bit 10,
 rotated stick values in the upper 16 bits, exactly as cc3dsfs does. Idle value: `0x80800081`.
@@ -117,8 +134,12 @@ gcc -O2 -I../source test_mirror.c ../source/mirror_assembler.c -o test_mirror &&
 * `test_packet`: the encoder against the original cc3dsfs functions (excerpt in `cc3dsfs_ref.inc`) on
   millions of random inputs, the motion byte layout and the gyro axis round trip through Luma's receive code.
 * `test_policy`: when packets are sent (nothing while idle, buttons never delayed, rate limit, motion keep-alive).
-* `test_mirror`: the mirror protocol, frame reassembly (shuffled, duplicated, lost and wrapped fragments)
-  and the rotation into the 3DS framebuffer layout.
+* `test_mirror`: the mirror protocol, frame reassembly (shuffled, duplicated, lost and wrapped fragments),
+  repair requests, input packets and the rotation into the 3DS framebuffer layout.
+* `test_mirror_net`: the real `mirror.c` talking over UDP to a fake cc3dsfs that loses packets (0, 5, 20%,
+  and pictures sent back to back), checking that every picture shown is exactly the one that was sent:
+  `gcc -O2 -Itests/shim -Isource tests/test_mirror_net.c source/mirror.c source/mirror_assembler.c -o test_mirror_net`
+  (from the project folder; `shim/3ds.h` stands in for libctru's clock).
 
 ## Known limitations
 
@@ -126,8 +147,10 @@ gcc -O2 -I../source test_mirror.c ../source/mirror_assembler.c -o test_mirror &&
   3DS code compiles cleanly against libctru's headers, but it has not been linked with devkitARM or run
   on a console. Timing-sensitive parts (the receiver thread on the second core, how fast the Wi-Fi takes
   the pictures) can only be judged on real consoles.
-* If movement still feels wrong on the target, one more thing to look at is Luma's own receive loop:
-  it handles one packet per iteration, so a slow target can fall behind any sender.
+* Luma applies every packet it receives, from any sender. Two programs sending to the same target (for
+  example cc3dsfs and this app, with the Consolizer option off) will fight over the buttons. Use the
+  Consolizer option so cc3dsfs merges them.
+* Luma's receive loop handles one packet per iteration, so a slow target can fall behind any sender.
 * Stick scaling: raw values are normalised with `IR_CPAD_RANGE` (156) and `IR_CSTICK_RANGE`
   (145) in `source/packet.h`. If the target never reaches full deflection, lower the value.
 * One deliberate difference from cc3dsfs: its C-Stick clamp returns 0 instead of 255 at the

@@ -45,10 +45,11 @@ int main(void)
     CHECK(memcmp(req, "IRBS\x01\x01\0\0", 8) == 0, "request header bytes");
     CHECK(!bmp_parse_request(req, sizeof(req) - 1, &nonce), "short request rejected");
 
-    uint8_t rep[BMP_REPLY_SIZE]; bmp_reply_t r = { 7, BMP_STATE_SENDING, 250, 320, 240 }, r2;
+    uint8_t rep[BMP_REPLY_SIZE]; bmp_reply_t r = { 7, BMP_STATE_SENDING, BMP_REPLY_FLAG_RELAY, 250, 320, 240 }, r2;
     bmp_write_reply(rep, &r);
     CHECK(bmp_parse_reply(rep, sizeof(rep), &r2) && r2.nonce == 7 && r2.state == 1 && r2.interval_ms == 250 &&
-          r2.width == 320 && r2.height == 240, "reply");
+          r2.width == 320 && r2.height == 240 && r2.flags == BMP_REPLY_FLAG_RELAY, "reply");
+    CHECK(rep[13] == 1, "relay flag is byte 13");
     CHECK(!bmp_parse_reply(req, sizeof(req), &r2), "request is not a reply");
     rep[0] = 'X';
     CHECK(!bmp_parse_reply(rep, sizeof(rep), &r2), "bad magic rejected");
@@ -105,6 +106,33 @@ int main(void)
     CHECK(!bmp_parse_fragment(pkt, len, &f, &pl), "unknown format rejected");
     len = make_fragment(pkt, 1, 3); pkt[22] = 10;
     CHECK(!bmp_parse_fragment(pkt, len, &f, &pl), "wrong payload length rejected");
+
+    /* NACK round trip and the missing-fragment bitmap */
+    bmp_assembler_init(a);
+    make_image(7);
+    for (int i = 0; i < 128; i++) if (i != 3 && i != 9 && i != 127) feed(a, 500, i);
+    uint8_t missing[16];
+    CHECK(bmp_assembler_incomplete(a), "partial frame is incomplete");
+    CHECK(bmp_assembler_missing(a, missing) == 3, "three missing");
+    CHECK(missing[0] == 0x08 && missing[1] == 0x02 && missing[15] == 0x80, "bitmap bits: %02x %02x %02x", missing[0], missing[1], missing[15]);
+    uint8_t nack[BMP_NACK_SIZE]; uint32_t nid = 0; uint8_t m2[16];
+    bmp_write_nack(nack, 500, missing);
+    CHECK(bmp_parse_nack(nack, sizeof(nack), &nid, m2) && nid == 500 && memcmp(missing, m2, 16) == 0, "nack round trip");
+    CHECK(!bmp_parse_nack(nack, sizeof(nack) - 1, &nid, m2), "short nack rejected");
+    CHECK(feed(a, 500, 3) == BMP_ASM_PARTIAL && feed(a, 500, 9) == BMP_ASM_PARTIAL, "repair fragments");
+    CHECK(feed(a, 500, 127) == BMP_ASM_COMPLETE && memcmp(a->raw, image, sizeof(image)) == 0, "repaired frame identical");
+    CHECK(!bmp_assembler_incomplete(a), "a complete frame is not incomplete");
+    CHECK(bmp_assembler_missing(a, missing) == 0, "nothing missing once complete");
+
+    /* INPUT packets */
+    uint8_t frame36[36], wire[BMP_INPUT_SIZE_MAX]; const uint8_t *fp; size_t fs; uint32_t seq = 0;
+    for (int i = 0; i < 36; i++) frame36[i] = (uint8_t)(i * 3 + 1);
+    size_t wl = bmp_write_input(wire, 77, frame36, 36);
+    CHECK(wl == 48 && bmp_parse_input(wire, wl, &seq, &fp, &fs) && seq == 77 && fs == 36 && memcmp(fp, frame36, 36) == 0, "input 36");
+    wl = bmp_write_input(wire, 78, frame36, 20);
+    CHECK(wl == 32 && bmp_parse_input(wire, wl, &seq, &fp, &fs) && seq == 78 && fs == 20 && memcmp(fp, frame36, 20) == 0, "input 20");
+    CHECK(!bmp_parse_input(wire, 31, &seq, &fp, &fs), "short input rejected");
+    CHECK(bmp_packet_type(wire, wl) == BMP_TYPE_INPUT, "input type");
 
     /* rotation: pixel (x,y) of the upright image lands at dst[x*240 + 239-y] */
     static uint16_t dst[BMP_WIDTH * BMP_HEIGHT];

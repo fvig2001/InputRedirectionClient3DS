@@ -17,6 +17,12 @@
  * than BMP_CONNECTED_TIMEOUT_MS ago) from the IP configured as "3DS slave console" in cc3dsfs.
  * Only then does cc3dsfs send images, to the address the request came from.
  *
+ * Input relay. Luma applies every input packet it gets, from whoever sends it, and every packet holds
+ * the complete state, so two senders (cc3dsfs and the slave 3DS) aimed at the same 3DS overwrite each
+ * other. When the REPLY says relay = 1, the slave 3DS must therefore NOT send its inputs to the 3DS
+ * itself but to cc3dsfs (an INPUT packet), which merges them with its own and sends the result.
+ * relay = 0 (cc3dsfs isn't sending inputs anyway): the slave sends to the 3DS directly.
+ *
  * All integers are little endian.
  *
  * Common header (8 bytes)
@@ -29,7 +35,7 @@
  * REPLY     PC -> 3DS   (20 bytes)   common header +
  *   +8  u32 nonce (copied from the request)
  *   +12 u8  state  (BMP_STATE_*)
- *   +13 u8  reserved
+ *   +13 u8  flags  (BMP_REPLY_FLAG_*)
  *   +14 u16 interval_ms  (send interval configured in cc3dsfs, 1..5000)
  *   +16 u16 width  (320)
  *   +18 u16 height (240)
@@ -44,9 +50,22 @@
  *   +22 u16 payload_len   (BMP_FRAGMENT_PAYLOAD for every fragment of a 320x240 RGB565 frame)
  *   +24 ... payload       (bytes [frag_index * 1200, ...) of the raw frame)
  *
+ * NACK     3DS -> PC   (28 bytes)   common header +   (asks for the fragments of a picture that are missing)
+ *   +8  u32 frame_id
+ *   +12 u8[16] missing: bit (index & 7) of byte (index >> 3) is 1 if that fragment hasn't arrived
+ * INPUT     3DS -> PC   (32 or 48 bytes)   common header +   (the inputs of the slave 3DS, see "Input relay")
+ *   +8  u32 sequence (increments by 1 per packet; older ones that arrive late are dropped)
+ *   +12 u8[20 or 36] an Input Redirection frame exactly as it would be sent to the 3DS: the 20 bytes
+ *       of cc3dsfs' format (buttons, touch, circle pad, C-Stick/ZL/ZR, HOME), optionally followed by the
+ *       16 bytes of motion (accelerometer, gyroscope, flags)
+ *
  * Raw frame (format 0): 320x240 pixels, row-major, top-left origin (the 3DS bottom screen as the
  * user sees it, upright), 16 bit RGB565 little endian (R in the top 5 bits). 153600 bytes.
- * A frame with a missing fragment is dropped by the receiver (no retransmission).
+ * Lost fragments: the receiver (3DS) asks for what is missing with a NACK as soon as the last fragment of a
+ * picture has arrived, or when the picture stopped growing (BMP_NACK_IDLE_MS), and repeats that up to
+ * BMP_NACK_MAX_ROUNDS times. The sender resends those fragments, and holds off the next picture for
+ * BMP_REPAIR_HOLD_MS (BMP_REPAIR_HOLD_NACK_MS after each NACK) so the repair isn't cut short, because the
+ * receiver drops an unfinished picture when the next one starts.
  */
 #ifndef BMP_MIRROR_PROTOCOL_H
 #define BMP_MIRROR_PROTOCOL_H
@@ -65,15 +84,23 @@ extern "C" {
 #define BMP_TYPE_REQUEST          1
 #define BMP_TYPE_REPLY            2
 #define BMP_TYPE_FRAGMENT         3
+#define BMP_TYPE_NACK             4
+#define BMP_TYPE_INPUT            5
 
 #define BMP_STATE_DISABLED        0      /* sending is turned off in cc3dsfs */
 #define BMP_STATE_SENDING         1      /* enabled, and this 3DS is the configured slave */
 #define BMP_STATE_IP_MISMATCH     2      /* enabled, but this 3DS is not the configured slave IP */
 #define BMP_STATE_NO_VIDEO        3      /* enabled and matching, but cc3dsfs has no 3DS video */
 
+#define BMP_REPLY_FLAG_RELAY      0x01   /* send your inputs to cc3dsfs (INPUT), not to the 3DS */
+
 #define BMP_COMMON_HEADER_SIZE    8
 #define BMP_REQUEST_SIZE          12
 #define BMP_REPLY_SIZE            20
+#define BMP_NACK_SIZE             28
+#define BMP_INPUT_HEADER_SIZE     12
+#define BMP_INPUT_SIZE_MIN        (BMP_INPUT_HEADER_SIZE + 20)
+#define BMP_INPUT_SIZE_MAX        (BMP_INPUT_HEADER_SIZE + 36)
 #define BMP_FRAGMENT_HEADER_SIZE  24
 #define BMP_FRAGMENT_PAYLOAD      1200
 #define BMP_MAX_PACKET_SIZE       (BMP_FRAGMENT_HEADER_SIZE + BMP_FRAGMENT_PAYLOAD)
@@ -89,10 +116,18 @@ extern "C" {
 #define BMP_MAX_INTERVAL_MS       5000
 #define BMP_PING_PERIOD_MS        1000   /* 3DS: how often it asks */
 #define BMP_CONNECTED_TIMEOUT_MS  3500   /* PC: a 3DS is connected if it asked this recently */
+#define BMP_RELAY_KEEPALIVE_MS    250    /* 3DS: while relaying, repeat the inputs at least this often */
+#define BMP_REMOTE_TIMEOUT_MS     2000   /* PC: inputs of the 3DS are dropped after this long without any */
+#define BMP_NACK_IDLE_MS          25     /* 3DS: ask for missing fragments after this long without news */
+#define BMP_NACK_REPEAT_MS        30     /* 3DS: ... and again this often */
+#define BMP_NACK_MAX_ROUNDS       5      /* 3DS: ... at most this many times per picture */
+#define BMP_REPAIR_HOLD_MS        30     /* PC: after a picture, wait this long before the next one (repair window) */
+#define BMP_REPAIR_HOLD_NACK_MS   50     /* PC: ... and this long after each repair request */
 
 typedef struct {
     uint32_t nonce;
     uint8_t  state;
+    uint8_t  flags;          /* BMP_REPLY_FLAG_* */
     uint16_t interval_ms;
     uint16_t width;
     uint16_t height;
@@ -149,7 +184,7 @@ static inline int bmp_packet_type(const uint8_t *buf, size_t len)
         return 0;
     if (buf[4] != BMP_VERSION)
         return 0;
-    if (buf[5] < BMP_TYPE_REQUEST || buf[5] > BMP_TYPE_FRAGMENT)
+    if (buf[5] < BMP_TYPE_REQUEST || buf[5] > BMP_TYPE_INPUT)
         return 0;
     return buf[5];
 }
@@ -176,7 +211,7 @@ static inline size_t bmp_write_reply(uint8_t out[BMP_REPLY_SIZE], const bmp_repl
     bmp_write_common(out, BMP_TYPE_REPLY);
     bmp_put32(out + 8, r->nonce);
     out[12] = r->state;
-    out[13] = 0;
+    out[13] = r->flags;
     bmp_put16(out + 14, r->interval_ms);
     bmp_put16(out + 16, r->width);
     bmp_put16(out + 18, r->height);
@@ -189,6 +224,7 @@ static inline int bmp_parse_reply(const uint8_t *buf, size_t len, bmp_reply_t *r
         return 0;
     r->nonce = bmp_get32(buf + 8);
     r->state = buf[12];
+    r->flags = buf[13];
     r->interval_ms = bmp_get16(buf + 14);
     r->width = bmp_get16(buf + 16);
     r->height = bmp_get16(buf + 18);
@@ -238,6 +274,50 @@ static inline int bmp_parse_fragment(const uint8_t *buf, size_t len, bmp_fragmen
     if (len != (size_t)BMP_FRAGMENT_HEADER_SIZE + f->payload_len)
         return 0;
     *payload = buf + BMP_FRAGMENT_HEADER_SIZE;
+    return 1;
+}
+
+/* NACK */
+static inline size_t bmp_write_nack(uint8_t out[BMP_NACK_SIZE], uint32_t frame_id, const uint8_t missing[16])
+{
+    int i;
+    bmp_write_common(out, BMP_TYPE_NACK);
+    bmp_put32(out + 8, frame_id);
+    for (i = 0; i < 16; i++)
+        out[12 + i] = missing[i];
+    return BMP_NACK_SIZE;
+}
+
+static inline int bmp_parse_nack(const uint8_t *buf, size_t len, uint32_t *frame_id, uint8_t missing[16])
+{
+    int i;
+    if (bmp_packet_type(buf, len) != BMP_TYPE_NACK || len < BMP_NACK_SIZE)
+        return 0;
+    *frame_id = bmp_get32(buf + 8);
+    for (i = 0; i < 16; i++)
+        missing[i] = buf[12 + i];
+    return 1;
+}
+
+/* INPUT. frame_size is 20 or 36. Returns the size of the packet. */
+static inline size_t bmp_write_input(uint8_t *out, uint32_t sequence, const uint8_t *frame, size_t frame_size)
+{
+    size_t i;
+    bmp_write_common(out, BMP_TYPE_INPUT);
+    bmp_put32(out + 8, sequence);
+    for (i = 0; i < frame_size; i++)
+        out[BMP_INPUT_HEADER_SIZE + i] = frame[i];
+    return BMP_INPUT_HEADER_SIZE + frame_size;
+}
+
+/* On success *frame points inside buf and *frame_size is 20 or 36 (a 20..35 byte frame is cut to 20). */
+static inline int bmp_parse_input(const uint8_t *buf, size_t len, uint32_t *sequence, const uint8_t **frame, size_t *frame_size)
+{
+    if (bmp_packet_type(buf, len) != BMP_TYPE_INPUT || len < BMP_INPUT_SIZE_MIN)
+        return 0;
+    *sequence = bmp_get32(buf + 8);
+    *frame = buf + BMP_INPUT_HEADER_SIZE;
+    *frame_size = (len >= BMP_INPUT_SIZE_MAX) ? 36 : 20;
     return 1;
 }
 

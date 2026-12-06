@@ -1,6 +1,7 @@
 /* mirror.c - see mirror.h */
 #include "mirror.h"
 
+#include <3ds.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -11,33 +12,43 @@
 
 #include "mirror_assembler.h"
 
-#define THREAD_STACK_SIZE  (32 * 1024)
+#define IDLE_POLL_MS      8      /* socket read period while nothing has arrived for a while */
+#define BUSY_WINDOW_MS    100    /* "a while" */
+#define MAX_DRAIN         32     /* datagrams handled per call */
 
-static Thread        g_thread;
-static volatile bool g_quit;
-static volatile bool g_active;
-static volatile u32  g_generation;          /* bumped by mirror_start: the thread restarts its state */
+static int       g_sock = -1;
+static bool      g_active;
+static uint32_t  g_ip_be;
+static uint32_t  g_nonce;
 
-static LightLock     g_lock;
-static u32           g_ip_be;               /* Consolizer address, network byte order (guarded) */
-static u64           g_start_ms;
-static u64           g_last_reply_ms;
-static uint8_t       g_reply_state;
-static uint16_t      g_reply_interval;
-static bool          g_socket_error;
-static bool          g_have_frame;
-static u32           g_fps;
+static uint64_t  g_start_ms, g_last_reply_ms, g_last_ping_ms, g_last_open_try_ms;
+static uint64_t  g_last_poll_ms, g_last_rx_ms, g_last_fragment_ms, g_last_nack_ms, g_fps_start_ms;
 
-static uint16_t      g_staged[BMP_WIDTH * BMP_HEIGHT];   /* newest complete frame, 3DS fb layout */
-static u32           g_staged_seq;
-static u32           g_taken_seq;
+static uint8_t   g_reply_state, g_reply_flags;
+static uint16_t  g_reply_interval;
+static bool      g_socket_error;
+static bool      g_have_frame, g_frame_new;
+static uint32_t  g_fps, g_frames_this_sec;
+static uint32_t  g_packets_rx, g_frames_done, g_nacks_sent, g_send_errors;
 
-static bmp_assembler_t g_asm;                /* only touched by the worker thread */
-static uint8_t         g_rx[BMP_MAX_PACKET_SIZE + 64];
+static uint32_t  g_nack_frame_id;
+static unsigned  g_nack_rounds;
 
-static u64 now_ms(void)
+static bmp_assembler_t g_asm;
+static uint16_t  g_staged[BMP_WIDTH * BMP_HEIGHT];   /* newest complete picture, 3DS framebuffer layout */
+static uint8_t   g_rx[BMP_MAX_PACKET_SIZE + 64];
+
+static uint64_t now_ms(void)
 {
     return svcGetSystemTick() * 1000ULL / SYSCLOCK_ARM11;
+}
+
+static void close_socket(void)
+{
+    if (g_sock >= 0) {
+        close(g_sock);
+        g_sock = -1;
+    }
 }
 
 static int open_socket(void)
@@ -46,9 +57,6 @@ static int open_socket(void)
     if (s < 0)
         return -1;
     fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
-
-    int rcvbuf = 64 * 1024;                  /* best effort: a frame arrives as a burst */
-    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -62,20 +70,31 @@ static int open_socket(void)
     return s;
 }
 
-static void handle_packet(const uint8_t *buf, size_t len, u64 now, u32 frames_counter[1])
+static void send_to_cc3dsfs(const uint8_t *data, size_t len)
+{
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof(to));
+    to.sin_family = AF_INET;
+    to.sin_port = htons(BMP_CONTROL_PORT);
+    to.sin_addr.s_addr = g_ip_be;
+    ssize_t r = sendto(g_sock, data, len, 0, (struct sockaddr *)&to, sizeof(to));
+    if (r != (ssize_t)len && !(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
+        g_send_errors++;
+}
+
+static void handle_packet(const uint8_t *buf, size_t len, uint64_t now)
 {
     switch (bmp_packet_type(buf, len)) {
     case BMP_TYPE_REPLY: {
         bmp_reply_t r;
         if (!bmp_parse_reply(buf, len, &r))
             return;
-        LightLock_Lock(&g_lock);
         g_last_reply_ms = now;
         g_reply_state = r.state;
+        g_reply_flags = r.flags;
         g_reply_interval = r.interval_ms;
         if (r.state != BMP_STATE_SENDING)
             g_have_frame = false;            /* don't keep showing an old picture */
-        LightLock_Unlock(&g_lock);
         break;
     }
     case BMP_TYPE_FRAGMENT: {
@@ -83,13 +102,15 @@ static void handle_packet(const uint8_t *buf, size_t len, u64 now, u32 frames_co
         const uint8_t *payload;
         if (!bmp_parse_fragment(buf, len, &f, &payload))
             return;
-        if (bmp_assembler_feed(&g_asm, &f, payload) == BMP_ASM_COMPLETE) {
-            LightLock_Lock(&g_lock);
-            bmp_rotate_to_3ds_fb(g_asm.raw, g_staged);
-            g_staged_seq++;
+        bmp_asm_result_t res = bmp_assembler_feed(&g_asm, &f, payload);
+        if (res != BMP_ASM_IGNORED)
+            g_last_fragment_ms = now;
+        if (res == BMP_ASM_COMPLETE) {
+            bmp_rotate_to_3ds_fb(g_asm.raw, g_staged);   /* now: the next picture overwrites raw[] */
             g_have_frame = true;
-            LightLock_Unlock(&g_lock);
-            frames_counter[0]++;
+            g_frame_new = true;
+            g_frames_this_sec++;
+            g_frames_done++;
         }
         break;
     }
@@ -98,158 +119,127 @@ static void handle_packet(const uint8_t *buf, size_t len, u64 now, u32 frames_co
     }
 }
 
-static void worker(void *arg)
+/* A picture that stopped growing is repaired by asking for what is missing (a few times) */
+static void ask_for_missing(uint64_t now)
 {
-    (void)arg;
-    int sock = -1;
-    u32 my_generation = 0;
-    u64 last_ping = 0, last_open_try = 0, fps_start = 0;
-    u32 frames_this_sec = 0, nonce = 0;
-    u32 peer_ip_be = 0;
-
-    while (!g_quit) {
-        if (!g_active) {
-            if (sock >= 0) {
-                close(sock);
-                sock = -1;
-            }
-            svcSleepThread(20 * 1000 * 1000LL);
-            continue;
-        }
-
-        u64 now = now_ms();
-
-        if (my_generation != g_generation) {   /* (re)started */
-            my_generation = g_generation;
-            if (sock >= 0) {
-                close(sock);
-                sock = -1;
-            }
-            bmp_assembler_init(&g_asm);
-            last_ping = 0;
-            last_open_try = 0;
-            fps_start = now;
-            frames_this_sec = 0;
-            LightLock_Lock(&g_lock);
-            peer_ip_be = g_ip_be;
-            LightLock_Unlock(&g_lock);
-        }
-
-        if (sock < 0) {
-            if (last_open_try == 0 || now - last_open_try >= 1000) {
-                last_open_try = now ? now : 1;
-                sock = open_socket();
-                LightLock_Lock(&g_lock);
-                g_socket_error = (sock < 0);
-                LightLock_Unlock(&g_lock);
-            }
-            if (sock < 0) {
-                svcSleepThread(50 * 1000 * 1000LL);
-                continue;
-            }
-        }
-
-        /* Ask cc3dsfs once a second: it only sends while it keeps hearing from us */
-        if (last_ping == 0 || now - last_ping >= BMP_PING_PERIOD_MS) {
-            uint8_t req[BMP_REQUEST_SIZE];
-            struct sockaddr_in to;
-            memset(&to, 0, sizeof(to));
-            to.sin_family = AF_INET;
-            to.sin_port = htons(BMP_CONTROL_PORT);
-            to.sin_addr.s_addr = peer_ip_be;
-            bmp_write_request(req, ++nonce);
-            sendto(sock, req, sizeof(req), 0, (struct sockaddr *)&to, sizeof(to));
-            last_ping = now ? now : 1;
-        }
-
-        /* Drain everything that is waiting (a frame arrives as a burst of fragments) */
-        bool got_any = false;
-        for (int i = 0; i < 256; i++) {
-            struct sockaddr_in from;
-            socklen_t from_len = sizeof(from);
-            ssize_t n = recvfrom(sock, g_rx, sizeof(g_rx), 0, (struct sockaddr *)&from, &from_len);
-            if (n <= 0)
-                break;
-            got_any = true;
-            if (from.sin_addr.s_addr != peer_ip_be)
-                continue;                      /* only the configured Consolizer */
-            handle_packet(g_rx, (size_t)n, now, &frames_this_sec);
-        }
-
-        now = now_ms();
-        if (now - fps_start >= 1000) {
-            LightLock_Lock(&g_lock);
-            g_fps = frames_this_sec;
-            LightLock_Unlock(&g_lock);
-            frames_this_sec = 0;
-            fps_start = now;
-        }
-
-        if (!got_any)
-            svcSleepThread(1 * 1000 * 1000LL);
+    if (!bmp_assembler_incomplete(&g_asm))
+        return;
+    if (g_asm.frame_id != g_nack_frame_id) {
+        g_nack_frame_id = g_asm.frame_id;
+        g_nack_rounds = 0;
     }
+    if (g_nack_rounds >= BMP_NACK_MAX_ROUNDS)
+        return;
+    /* Ask when the picture stopped growing, or as soon as its last fragment has arrived */
+    bool stalled = now - g_last_fragment_ms >= BMP_NACK_IDLE_MS;
+    if (!(stalled || bmp_assembler_tail_seen(&g_asm)) || now - g_last_nack_ms < BMP_NACK_REPEAT_MS)
+        return;
 
-    if (sock >= 0)
-        close(sock);
+    uint8_t missing[16], pkt[BMP_NACK_SIZE];
+    bmp_assembler_missing(&g_asm, missing);
+    bmp_write_nack(pkt, g_asm.frame_id, missing);
+    send_to_cc3dsfs(pkt, sizeof(pkt));
+    g_nack_rounds++;
+    g_nacks_sent++;
+    g_last_nack_ms = now;
 }
 
-bool mirror_init(bool is_new3ds)
+void mirror_init(void)
 {
-    LightLock_Init(&g_lock);
-    g_quit = false;
     g_active = false;
-
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    prio -= 1;
-    if (prio < 0x18)
-        prio = 0x18;
-
-    /* Keep the receiver away from the core that sends the inputs when the console allows it */
-    int affinity = -2;
-    if (is_new3ds)
-        affinity = 2;
-    else if (R_SUCCEEDED(APT_SetAppCpuTimeLimit(30)))
-        affinity = 1;
-
-    g_thread = threadCreate(worker, NULL, THREAD_STACK_SIZE, prio, affinity, false);
-    if (!g_thread)
-        g_thread = threadCreate(worker, NULL, THREAD_STACK_SIZE, prio, -2, false);
-    return g_thread != NULL;
+    g_sock = -1;
 }
 
 void mirror_exit(void)
 {
-    g_quit = true;
-    g_active = false;
-    if (g_thread) {
-        threadJoin(g_thread, U64_MAX);
-        threadFree(g_thread);
-        g_thread = NULL;
-    }
+    mirror_stop();
 }
 
 void mirror_start(const uint8_t ip[4])
 {
-    LightLock_Lock(&g_lock);
+    close_socket();
     memcpy(&g_ip_be, ip, 4);                   /* bytes are already in network order */
-    g_start_ms = now_ms();
+    uint64_t now = now_ms();
+    g_start_ms = now;
     g_last_reply_ms = 0;
+    g_last_ping_ms = 0;
+    g_last_open_try_ms = 0;
+    g_last_poll_ms = 0;
+    g_last_rx_ms = 0;
+    g_last_fragment_ms = now;
+    g_last_nack_ms = 0;
+    g_fps_start_ms = now;
     g_reply_state = BMP_STATE_DISABLED;
+    g_reply_flags = 0;
     g_reply_interval = 0;
     g_socket_error = false;
     g_have_frame = false;
-    g_fps = 0;
-    g_taken_seq = g_staged_seq;
-    LightLock_Unlock(&g_lock);
-
-    g_generation++;
+    g_frame_new = false;
+    g_fps = g_frames_this_sec = 0;
+    g_packets_rx = g_frames_done = g_nacks_sent = g_send_errors = 0;
+    g_nack_rounds = 0;
+    g_nack_frame_id = 0;
+    bmp_assembler_init(&g_asm);
     g_active = true;
 }
 
 void mirror_stop(void)
 {
     g_active = false;
+    close_socket();
+}
+
+void mirror_poll(void)
+{
+    if (!g_active)
+        return;
+
+    uint64_t now = now_ms();
+
+    if (g_sock < 0) {
+        if (g_last_open_try_ms == 0 || now - g_last_open_try_ms >= 1000) {
+            g_last_open_try_ms = now ? now : 1;
+            g_sock = open_socket();
+            g_socket_error = (g_sock < 0);
+        }
+        if (g_sock < 0)
+            return;
+    }
+
+    /* Ask cc3dsfs once a second: it only sends while it keeps hearing from us */
+    if (g_last_ping_ms == 0 || now - g_last_ping_ms >= BMP_PING_PERIOD_MS) {
+        uint8_t req[BMP_REQUEST_SIZE];
+        bmp_write_request(req, ++g_nonce);
+        send_to_cc3dsfs(req, sizeof(req));
+        g_last_ping_ms = now ? now : 1;
+    }
+
+    /* Every read is a call to the socket service, so while nothing is coming in it is done only
+     * every few milliseconds; while a picture is arriving, on every call */
+    bool busy = g_last_rx_ms != 0 && now - g_last_rx_ms < BUSY_WINDOW_MS;
+    if (busy || now - g_last_poll_ms >= IDLE_POLL_MS) {
+        g_last_poll_ms = now;
+        for (int i = 0; i < MAX_DRAIN; i++) {
+            struct sockaddr_in from;
+            socklen_t from_len = sizeof(from);
+            ssize_t n = recvfrom(g_sock, g_rx, sizeof(g_rx), 0, (struct sockaddr *)&from, &from_len);
+            if (n <= 0)
+                break;
+            if (from.sin_addr.s_addr != g_ip_be)
+                continue;                      /* only the configured Consolizer */
+            g_packets_rx++;
+            g_last_rx_ms = now ? now : 1;
+            handle_packet(g_rx, (size_t)n, now);
+        }
+    }
+
+    ask_for_missing(now);
+
+    if (now - g_fps_start_ms >= 1000) {
+        g_fps = g_frames_this_sec;
+        g_frames_this_sec = 0;
+        g_fps_start_ms = now;
+    }
 }
 
 void mirror_get_status(mirror_status_t *out)
@@ -260,16 +250,14 @@ void mirror_get_status(mirror_status_t *out)
         return;
     }
 
-    u64 now = now_ms();
-    LightLock_Lock(&g_lock);
-    u64 since_start = now - g_start_ms;
+    uint64_t now = now_ms();
     bool replied = g_last_reply_ms != 0 && (now - g_last_reply_ms) <= BMP_CONNECTED_TIMEOUT_MS;
 
     if (g_socket_error)
         out->state = MIRROR_SOCKET_ERROR;
     else if (!replied)
-        out->state = (g_last_reply_ms == 0 && since_start <= BMP_CONNECTED_TIMEOUT_MS) ? MIRROR_WAITING
-                                                                                         : MIRROR_NO_RESPONSE;
+        out->state = (g_last_reply_ms == 0 && now - g_start_ms <= BMP_CONNECTED_TIMEOUT_MS) ? MIRROR_WAITING
+                                                                                           : MIRROR_NO_RESPONSE;
     else if (g_reply_state == BMP_STATE_SENDING)
         out->state = MIRROR_SENDING;
     else if (g_reply_state == BMP_STATE_IP_MISMATCH)
@@ -279,21 +267,21 @@ void mirror_get_status(mirror_status_t *out)
     else
         out->state = MIRROR_DISABLED;
 
+    out->relay = replied && (g_reply_flags & BMP_REPLY_FLAG_RELAY);
     out->fps = g_fps;
     out->interval_ms = g_reply_interval;
     out->image_ready = g_have_frame && out->state == MIRROR_SENDING;
-    LightLock_Unlock(&g_lock);
+    out->packets_rx = g_packets_rx;
+    out->frames_done = g_frames_done;
+    out->nacks_sent = g_nacks_sent;
+    out->send_errors = g_send_errors;
 }
 
 bool mirror_take_frame(uint16_t *dst)
 {
-    bool fresh = false;
-    LightLock_Lock(&g_lock);
-    if (g_have_frame && g_staged_seq != g_taken_seq) {
-        memcpy(dst, g_staged, sizeof(g_staged));
-        g_taken_seq = g_staged_seq;
-        fresh = true;
-    }
-    LightLock_Unlock(&g_lock);
-    return fresh;
+    if (!g_have_frame || !g_frame_new)
+        return false;
+    memcpy(dst, g_staged, sizeof(g_staged));
+    g_frame_new = false;
+    return true;
 }

@@ -1,13 +1,14 @@
 /*
- * mirror.h - receives the bottom screen image from cc3dsfs ("Consolizer").
- * A background thread owns the UDP socket: it pings cc3dsfs once a second, reads the replies and
- * reassembles the image fragments (see mirror_proto.h). The main thread only polls the status and
- * takes finished frames.
+ * mirror.h - talks to cc3dsfs ("Consolizer"): receives the bottom screen picture and learns whether the
+ * inputs have to be sent through it (see mirror_proto.h).
+ *
+ * Everything runs on the caller's thread: mirror_poll() is called from the main loop. There is no
+ * extra thread, so only one thread ever uses the socket service, and the socket is read at a
+ * relaxed pace while nothing is arriving.
  */
 #ifndef MIRROR_H
 #define MIRROR_H
 
-#include <3ds.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -26,23 +27,31 @@ typedef enum {
 
 typedef struct {
     mirror_state_t state;
-    uint32_t       fps;          /* complete frames received in the last second */
-    uint16_t       interval_ms;  /* interval configured in cc3dsfs (from its reply) */
-    bool           image_ready;  /* at least one frame was received in the SENDING state */
+    bool           relay;         /* cc3dsfs answered recently and wants our inputs sent to it */
+    bool           image_ready;   /* a picture was received in the SENDING state */
+    uint16_t       interval_ms;   /* interval configured in cc3dsfs (from its reply) */
+    uint32_t       fps;           /* complete pictures received in the last second */
+    /* for the diagnostics line */
+    uint32_t       packets_rx;    /* datagrams from cc3dsfs */
+    uint32_t       frames_done;
+    uint32_t       nacks_sent;
+    uint32_t       send_errors;   /* failed pings / nacks */
 } mirror_status_t;
 
-/* Call once after socInit(). Creates the worker thread (idle until mirror_start). */
-bool mirror_init(bool is_new3ds);
+void mirror_init(void);
 void mirror_exit(void);
 
-/* Start/stop talking to cc3dsfs at the given IPv4 address. */
+/* Start/stop talking to cc3dsfs at the given IPv4 address (bytes in network order). */
 void mirror_start(const uint8_t ip[4]);
 void mirror_stop(void);
 
+/* Call every iteration of the main loop while started. Cheap when nothing is happening. */
+void mirror_poll(void);
+
 void mirror_get_status(mirror_status_t *out);
 
-/* Copies the newest frame, if there is one that was not taken yet, into dst (BMP_FRAME_BYTES,
- * layout of a GSP_RGB565_OES bottom screen framebuffer). Returns true if dst was written. */
+/* Copies the newest picture, if it wasn't taken yet, into dst (BMP_FRAME_BYTES, the layout of a
+ * GSP_RGB565_OES bottom screen framebuffer). Returns true if dst was written. */
 bool mirror_take_frame(uint16_t *dst);
 
 #endif
