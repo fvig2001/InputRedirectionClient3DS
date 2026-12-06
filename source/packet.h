@@ -13,7 +13,7 @@
  *   +8  u32  circlePad   (y12 << 12) | x12, centre 0x7FF7FF
  *   +12 u32  cpp         (cy8 << 24) | (cx8 << 16) | (irButtons << 8) | 0x81
  *                        irButtons: bit1 = ZR, bit2 = ZL.  Neutral = 0x80800081
- *   +16 u32  interface   bit0 HOME, bit1 POWER, bit2 POWER long (unused here)
+ *   +16 u32  interface   bit0 HOME, bit1 POWER, bit2 POWER long (bit0 used for the HOME combo)
  * Extended 36-byte frame (Luma3DS "Consolizer" fork) appends:
  *   +20 s16[3] accelerometer x, y, z                 (raw HID units)
  *   +26 s16[3] gyroscope x(roll), y(pitch), z(yaw)   (raw HID units)
@@ -61,6 +61,7 @@ typedef struct {
     int      cstick_y;
     bool     zl;
     bool     zr;
+    bool     home;      /* HOME press, sent in the interface word (bit 0) */
 } ir_input_t;
 
 /* Raw motion, exactly as the HID service reports it ("sent as is"). */

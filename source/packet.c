@@ -89,7 +89,8 @@ void ir_encode_frame(uint8_t out[IR_FRAME_SIZE], const ir_input_t *in)
                                             norm(in->cpad_y, IR_CPAD_RANGE)));
     put_le32(out + 12, ir_encode_cpp(norm(in->cstick_x, IR_CSTICK_RANGE),
                                      norm(in->cstick_y, IR_CSTICK_RANGE), ir_buttons));
-    put_le32(out + 16, 0); /* HOME / POWER cannot be read by homebrew */
+    /* Homebrew can't read the real HOME/POWER buttons; HOME is sent via a combo (see main.c). */
+    put_le32(out + 16, in->home ? 1u : 0u);
 }
 
 bool ir_encode_motion(uint8_t out[IR_MOTION_EXT_SIZE], const ir_motion_t *m)

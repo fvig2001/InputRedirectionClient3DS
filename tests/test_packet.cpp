@@ -71,6 +71,13 @@ int main() {
     in.zr = false; in.zl = true; ir_encode_frame(pkt, &in);
     CHECK(pkt[13] == 0x04, "ZL: %02x", pkt[13]);
 
+    // HOME combo flag goes to bit 0 of the interface word (+16).
+    memset(&in, 0, sizeof(in));
+    ir_encode_frame(pkt, &in);
+    CHECK(pkt[16] == 0 && pkt[17] == 0, "home off");
+    in.home = true; ir_encode_frame(pkt, &in);
+    CHECK(pkt[16] == 1 && pkt[17] == 0 && pkt[18] == 0 && pkt[19] == 0, "home on");
+
     // Neutral frame == frame built from an idle input.
     memset(&in, 0, sizeof(in));
     uint8_t a[IR_FRAME_SIZE], b[IR_FRAME_SIZE];
