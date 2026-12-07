@@ -62,10 +62,13 @@
  * Raw frame (format 0): 320x240 pixels, row-major, top-left origin (the 3DS bottom screen as the
  * user sees it, upright), 16 bit RGB565 little endian (R in the top 5 bits). 153600 bytes.
  * Lost fragments: the receiver (3DS) asks for what is missing with a NACK as soon as the last fragment of a
- * picture has arrived, or when the picture stopped growing (BMP_NACK_IDLE_MS), and repeats that up to
- * BMP_NACK_MAX_ROUNDS times. The sender resends those fragments, and holds off the next picture for
- * BMP_REPAIR_HOLD_MS (BMP_REPAIR_HOLD_NACK_MS after each NACK) so the repair isn't cut short, because the
- * receiver drops an unfinished picture when the next one starts.
+ * picture has arrived, or when the picture stopped growing (BMP_NACK_IDLE_MS). It asks again only when the
+ * repair had time to arrive (BMP_NACK_REPEAT_BASE_MS plus BMP_NACK_REPEAT_PER_FRAGMENT_MS for each fragment it
+ * asked for) AND nothing is arriving any more: asking while the repair is still on its way makes the sender
+ * send everything twice, which adds load and causes more loss. At most BMP_NACK_MAX_ROUNDS requests per
+ * picture. The sender resends the fragments, and holds off the next picture for BMP_REPAIR_HOLD_MS after a
+ * picture (BMP_REPAIR_HOLD_NACK_MS plus BMP_REPAIR_HOLD_PER_FRAGMENT_MS per fragment after each NACK) so the
+ * repair isn't cut short: the receiver drops an unfinished picture when the next one starts.
  */
 #ifndef BMP_MIRROR_PROTOCOL_H
 #define BMP_MIRROR_PROTOCOL_H
@@ -119,10 +122,12 @@ extern "C" {
 #define BMP_RELAY_KEEPALIVE_MS    250    /* 3DS: while relaying, repeat the inputs at least this often */
 #define BMP_REMOTE_TIMEOUT_MS     2000   /* PC: inputs of the 3DS are dropped after this long without any */
 #define BMP_NACK_IDLE_MS          25     /* 3DS: ask for missing fragments after this long without news */
-#define BMP_NACK_REPEAT_MS        30     /* 3DS: ... and again this often */
-#define BMP_NACK_MAX_ROUNDS       5      /* 3DS: ... at most this many times per picture */
+#define BMP_NACK_REPEAT_BASE_MS   30     /* 3DS: ask again no sooner than this + ... */
+#define BMP_NACK_REPEAT_PER_FRAGMENT_MS 2 /* ... this per fragment asked for last time (the time the repair takes to arrive) */
+#define BMP_NACK_MAX_ROUNDS       5      /* 3DS: at most this many requests per picture */
 #define BMP_REPAIR_HOLD_MS        30     /* PC: after a picture, wait this long before the next one (repair window) */
-#define BMP_REPAIR_HOLD_NACK_MS   50     /* PC: ... and this long after each repair request */
+#define BMP_REPAIR_HOLD_NACK_MS   60     /* PC: after a repair request, wait this + ... */
+#define BMP_REPAIR_HOLD_PER_FRAGMENT_MS 2 /* ... this per fragment asked for, before the next picture */
 
 typedef struct {
     uint32_t nonce;

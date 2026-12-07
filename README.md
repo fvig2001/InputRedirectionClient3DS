@@ -59,36 +59,43 @@ really sent in the last second.
   Use it if a lost packet ever leaves something stuck: every packet carries the whole state, so
   the next packet of any kind also repairs it.
 
-## Consolizer (cc3dsfs): bottom screen and input relay
+## Consolizer (cc3dsfs): bottom screen
 
-Turn *Consolizer (cc3dsfs)* on, enter the IP address of the PC that runs cc3dsfs, and connect.
-It does two things.
+Turn *Consolizer (cc3dsfs)* on, enter the IP address of the PC that runs cc3dsfs, and connect. **There is
+nothing to set up for this 3DS in cc3dsfs**: the first 3DS that connects while no other slave is connected
+becomes the "3DS slave console" and its address is written to cc3dsfs's setting (and saved). To use another
+3DS, turn the first one's redirection off; after a few seconds the next one that connects takes over.
+(cc3dsfs: Input Redirection menu -> *Auto Slave IP* turns this off, *3DS Slave IP Address* sets it by hand.)
 
-**1. The bottom screen shows the picture of the target's bottom screen** that cc3dsfs sends, instead of
-plain white, so you can see where to touch. Touches are forwarded as always. Without it, or whenever
-cc3dsfs isn't sending, the bottom screen is white.
+The bottom screen then shows the picture of the target's bottom screen that cc3dsfs sends, instead of plain
+white, so you can see where to touch. Touches are forwarded as always. Without it, or whenever cc3dsfs isn't
+sending, the bottom screen is white.
 
-**2. Your inputs go through cc3dsfs instead of straight to the target** (shown on the top screen as
-*Inputs via Consolizer*). This is not optional when cc3dsfs also sends inputs to the same target: every
-packet holds the complete controller state and the target applies whichever arrives last, so two senders
-overwrite each other (buttons go on, off, on, off while you hold them). cc3dsfs merges your inputs with its
-own (buttons from both, touch/sticks from whoever uses them, motion from this 3DS) and sends one stream.
-If cc3dsfs doesn't send inputs itself, it tells this 3DS to send straight to the target as usual.
-
-* In cc3dsfs: Input Redirection menu -> *Enable Bottom Screen Mirror*, *3DS Slave IP Address* (this 3DS's
-  address) and *Bottom Image Send Time (ms)* (1 to 5000). Nothing is sent until this 3DS asks for it.
-* The top screen says what is going on: contacting, no response, sending is off in cc3dsfs, this
-  3DS is not the slave IP, no 3DS video, and the picture rate.
+* In cc3dsfs: Input Redirection menu -> *Enable Bottom Screen Mirror* and *Sending Time* (1 to 5000 ms).
+  Nothing is sent until this 3DS asks for it.
+* **Turning the mirror on pauses cc3dsfs's own input sending** (its settings are kept, and its virtual mouse
+  keeps working). Luma applies every packet it receives, from any sender, and every packet holds the whole
+  controller state, so two senders aimed at the same target overwrite each other (buttons go on, off, on,
+  off while you hold them). This 3DS then sends its inputs straight to the target.
+* If the mirror is off in cc3dsfs but cc3dsfs sends inputs and this 3DS is its slave, the inputs go through
+  cc3dsfs instead (shown as *Inputs via Consolizer*) and are merged with its own.
+* The top screen says what is going on: contacting, no response, sending is off in cc3dsfs, this 3DS is not
+  the slave, no 3DS video, and the picture rate.
 * Ports: this 3DS uses UDP **4951**, cc3dsfs uses UDP **4952**. Allow them through the PC firewall.
-* The picture is 320x240 RGB565 (153600 bytes) in 128 fragments, sent at about 0.8 MB/s, so a picture
-  takes about 0.2 s: very small intervals are limited by that, not by the setting. A 3DS drops datagrams
-  that arrive too fast, so it asks cc3dsfs for the missing ones ("repairs" on screen) and cc3dsfs waits a
-  moment before the next picture. At 10% packet loss in the PC tests nearly all pictures still arrive.
+* The picture is 320x240 RGB565 (153600 bytes) in 128 fragments. A 3DS drops datagrams that arrive faster
+  than it can read them, so cc3dsfs starts at about 0.8 MB/s (a picture takes about 0.2 s) and the 3DS asks for
+  the fragments that are missing. cc3dsfs slows down by itself when pictures need many repairs and speeds up
+  again when they stop needing them. Very small sending times are limited by this, not by the setting.
 * The Consolizer IP must be the address the PC sends from (the one this 3DS can reach it at).
 
-The counters on the connected screen help to see where a problem is: *total / failed / busy* count packets
-leaving this console (failed = the socket reported an error, busy = it was full and the packet is retried),
-*rx / pictures / repairs* count what comes from cc3dsfs.
+The counters on the connected screen show where a problem is: *total / failed / busy* count packets leaving
+this console (failed = the socket reported an error, busy = it was full and the packet is retried), and
+*pictures / dropped / repairs* count what comes from cc3dsfs (dropped = a picture that was given up because
+the next one had started). Roughly one repair per picture is normal on a busy link; many per picture means
+the link can't keep up.
+
+After the console is closed and opened again (or after the HOME menu), the screens are set up and redrawn
+from scratch, so no leftovers of the old text stay on them.
 
 Protocol: `source/mirror_proto.h` (identical to `include/BottomMirrorProtocol.h` in the cc3dsfs branch).
 

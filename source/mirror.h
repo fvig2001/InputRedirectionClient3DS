@@ -34,6 +34,7 @@ typedef struct {
     /* for the diagnostics line */
     uint32_t       packets_rx;    /* datagrams from cc3dsfs */
     uint32_t       frames_done;
+    uint32_t       frames_abandoned; /* pictures given up on: the next one started before this one was whole */
     uint32_t       nacks_sent;
     uint32_t       send_errors;   /* failed pings / nacks */
 } mirror_status_t;

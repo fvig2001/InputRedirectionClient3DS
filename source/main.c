@@ -35,6 +35,7 @@
 #define STREAM_MAX_HZ         120     /* cap for changes of sticks / motion (buttons and touch are never delayed) */
 #define MOTION_KEEPALIVE_MS   200     /* Luma gives the sensors back to the real hardware after 500 ms of silence */
 #define UI_REFRESH_MS         100
+#define DIAG_REFRESH_MS       500     /* the counters on screen change this often (each change is text to draw) */
 #define CPP_RESCAN_MS         3000    /* Old 3DS: re-start the IR service this often until a Circle Pad Pro answers */
 
 #define STOP_COMBO            (KEY_DUP | KEY_L | KEY_START)
@@ -66,6 +67,9 @@ static bool g_dbg_zl, g_dbg_zr;
 /* Counters shown on the connected screen: they say whether packets leave this console */
 static u32  g_tx_total, g_tx_eagain, g_tx_errors;
 static int  g_tx_last_errno;
+
+static volatile bool g_need_refresh = false;  /* set when the console woke up or came back from the HOME menu */
+static bool g_ui_poll_mirror = false;         /* read the network between two rows of text (see ui_flush) */
 
 static inline u64 ms_to_ticks(u32 ms)
 {
@@ -129,6 +133,10 @@ static void ui_flush(void)
         printf("\x1b[%d;1H%s" C_RESET "%*s", r, g_ui_next[r], pad, "");
         memcpy(g_ui_shown[r], g_ui_next[r], sizeof(g_ui_shown[r]));
         changed = true;
+        /* Drawing text on the 3DS is slow. The socket only holds a few datagrams, so while a picture is
+         * arriving the network is read between rows instead of after the whole screen. */
+        if (g_ui_poll_mirror)
+            mirror_poll();
     }
     if (changed)
         gfxFlushBuffers();
@@ -148,6 +156,40 @@ static void bottom_white(void)
         memset(fb, 0xFF, (size_t)w * h * 2);
     gfxFlushBuffers();
     gfxSwapBuffers();
+}
+
+/*
+ * After the console was closed and opened again (or the HOME menu was used) the screens can show leftovers:
+ * the framebuffers are not what the program last drew. Set the display up again, clear it, and make the
+ * next draw write every row (not only the changed ones).
+ */
+static void apt_hook_cb(APT_HookType hook, void *param)
+{
+    (void)param;
+    if (hook == APTHOOK_ONWAKEUP || hook == APTHOOK_ONRESTORE)
+        g_need_refresh = true;
+}
+
+static void refresh_screens(bool *bottom_has_image)
+{
+    gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
+    gfxSetDoubleBuffering(GFX_TOP, false);
+    gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
+    gfxSetDoubleBuffering(GFX_BOTTOM, true);
+    gfxSwapBuffersGpu();
+    gspWaitForVBlank();
+
+    u16 w, h;
+    u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &w, &h);
+    if (fb)
+        memset(fb, 0, (size_t)w * h * 2);
+    consoleClear();
+    g_ui_force = true;
+
+    bottom_white();                             /* once for each of the two buffers */
+    bottom_white();
+    *bottom_has_image = false;                  /* the picture comes back with the next one */
+    gfxFlushBuffers();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -216,7 +258,7 @@ static void build_setup_screen(const ir_config_t *cfg, int item, const int oct[2
 }
 
 static void build_connected_screen(const ir_config_t *cfg, u32 pps, bool wifi_ok, int send_errors,
-                                   int last_errno, const mirror_status_t *ms, bool relay)
+                                   int last_errno, const mirror_status_t *ms, const mirror_status_t *diag, bool relay)
 {
     ui_begin();
 
@@ -258,7 +300,7 @@ static void build_connected_screen(const ir_config_t *cfg, u32 pps, bool wifi_ok
         case MIRROR_SENDING:
             style = C_GOOD;
             if (ms->image_ready)
-                snprintf(text, sizeof(text), "Consolizer: bottom screen %lu fps", (unsigned long)ms->fps);
+                snprintf(text, sizeof(text), "Consolizer: bottom screen %lu fps", (unsigned long)diag->fps);
             else
                 snprintf(text, sizeof(text), "Consolizer: connected, waiting for image");
             break;
@@ -291,8 +333,9 @@ static void build_connected_screen(const ir_config_t *cfg, u32 pps, bool wifi_ok
             break;
         }
         ui_center(17, style, "%s", text);
-        ui_center(18, C_DIM, "rx %lu   pictures %lu   repairs %lu", (unsigned long)ms->packets_rx,
-                  (unsigned long)ms->frames_done, (unsigned long)ms->nacks_sent);
+        ui_center(18, C_DIM, "pictures %lu   dropped %lu   repairs %lu", (unsigned long)diag->frames_done,
+                  (unsigned long)diag->frames_abandoned, (unsigned long)diag->nacks_sent);
+        ui_center(19, C_DIM, "datagrams received %lu", (unsigned long)diag->packets_rx);
     }
 
     ui_center(25, C_DIM, "L + R + Start  =  HOME on the target");
@@ -518,6 +561,9 @@ int main(int argc, char **argv)
     bool soc_ok = soc_buf && R_SUCCEEDED(socInit(soc_buf, SOC_BUFFERSIZE));
     mirror_init();
 
+    aptHookCookie apt_cookie;
+    aptHook(&apt_cookie, apt_hook_cb, NULL);
+
     /* Old 3DS/2DS: start the IR service so a Circle Pad Pro is polled (see poll_cpp_link). */
     if (!g_is_new3ds)
         g_irrst_ok = R_SUCCEEDED(irrstInit());
@@ -560,8 +606,10 @@ int main(int argc, char **argv)
     int  send_errors = 0, last_errno = 0;
     bool wifi_ok = true;
 
-    mirror_status_t ms;
+    mirror_status_t ms, ms_diag;
     memset(&ms, 0, sizeof(ms));
+    memset(&ms_diag, 0, sizeof(ms_diag));
+    u64 last_diag = 0;
     bool bottom_has_image = false;
 
     const u64 ticks_per_poll = SYSCLOCK_ARM11 / POLL_RATE_HZ;
@@ -576,6 +624,12 @@ int main(int argc, char **argv)
         const u32 down = hidKeysDown();
         const u32 rep  = hidKeysDownRepeat();
         u64 now = svcGetSystemTick();
+
+        if (g_need_refresh) {
+            g_need_refresh = false;
+            refresh_screens(&bottom_has_image);
+            dirty = true;
+        }
 
         if (state == ST_SETUP) {
             if (wait_release) {
@@ -640,12 +694,18 @@ int main(int argc, char **argv)
                 state = ST_SETUP;
                 wait_release = true;
                 snprintf(msg, sizeof(msg), "Input redirection stopped");
+                g_ui_poll_mirror = false;
                 dirty = true;
             } else {
                 /* cc3dsfs: pictures, repairs, and whether it wants our inputs sent through it */
+                g_ui_poll_mirror = cfg.consolizer;
                 if (cfg.consolizer) {
                     mirror_poll();
                     mirror_get_status(&ms);
+                    if (now - last_diag >= ms_to_ticks(DIAG_REFRESH_MS)) {
+                        last_diag = now;
+                        ms_diag = ms;
+                    }
                 }
 
                 bool want_relay = cfg.consolizer && ms.relay;
@@ -725,7 +785,7 @@ int main(int argc, char **argv)
             if (state == ST_SETUP)
                 build_setup_screen(&cfg, item, oct, msg);
             else
-                build_connected_screen(&cfg, pps, wifi_ok, send_errors, last_errno, &ms, relay);
+                build_connected_screen(&cfg, pps, wifi_ok, send_errors, last_errno, &ms, &ms_diag, relay);
             ui_flush();
             last_draw = now;
             dirty = false;
@@ -747,6 +807,7 @@ int main(int argc, char **argv)
     }
 
     mirror_exit();
+    aptUnhook(&apt_cookie);
 
     if (motion_on) {
         HIDUSER_DisableGyroscope();

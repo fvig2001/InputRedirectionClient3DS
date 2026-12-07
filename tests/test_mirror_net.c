@@ -67,9 +67,10 @@ static void pc_step(double t, unsigned *seed)
             sendto(pc, out, sizeof(out), 0, (struct sockaddr *)&from, fl);
         } else if (bmp_parse_nack(buf, (size_t)n, &id, missing)) {
             if (id == frame_id) {
-                hold_until = t + BMP_REPAIR_HOLD_NACK_MS / 1000.0;
+                int m = 0;
                 for (int i = 0; i < BMP_FRAGMENTS_PER_FRAME; i++)
-                    if (missing[i >> 3] & (1u << (i & 7))) send_fragment(i, true);
+                    if (missing[i >> 3] & (1u << (i & 7))) { send_fragment(i, true); m++; }
+                hold_until = t + (BMP_REPAIR_HOLD_NACK_MS + BMP_REPAIR_HOLD_PER_FRAGMENT_MS * m) / 1000.0;
             }
         }
     }
@@ -149,11 +150,13 @@ int main(void)
     printf("5%% loss:   %lu pictures (%lu fragments dropped, %lu resent), %lu corrupt, %lu repair requests\n", pictures,
            dropped_fragments, resent_fragments, corrupt, repairs);
     CHECK(pictures >= 9 && corrupt == 0, "with 5%% loss most pictures arrive (without repairs about 1 in 1000 would)");
+    CHECK(repairs <= pictures * 3, "at most a few repair requests per picture at 5%% loss (%lu requests for %lu pictures)", repairs, pictures);
 
     run(0.20, 4.0, &pictures, &corrupt, &repairs);
     printf("20%% loss:  %lu pictures (%lu fragments dropped, %lu resent), %lu corrupt, %lu repair requests\n", pictures,
            dropped_fragments, resent_fragments, corrupt, repairs);
     CHECK(pictures >= 7 && corrupt == 0, "with 20%% loss pictures still arrive and are never mixed up");
+    CHECK(repairs <= pictures * 5, "no storm of repair requests at 20%% loss (%lu requests for %lu pictures)", repairs, pictures);
 
     picture_period = 0.0;                        /* back to back: there is never a pause to wait for */
     run(0.05, 4.0, &pictures, &corrupt, &repairs);

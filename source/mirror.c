@@ -29,7 +29,8 @@ static uint16_t  g_reply_interval;
 static bool      g_socket_error;
 static bool      g_have_frame, g_frame_new;
 static uint32_t  g_fps, g_frames_this_sec;
-static uint32_t  g_packets_rx, g_frames_done, g_nacks_sent, g_send_errors;
+static uint32_t  g_packets_rx, g_frames_done, g_frames_abandoned, g_nacks_sent, g_send_errors;
+static unsigned  g_last_nack_missing;     /* fragments asked for by the last request */
 
 static uint32_t  g_nack_frame_id;
 static unsigned  g_nack_rounds;
@@ -102,7 +103,11 @@ static void handle_packet(const uint8_t *buf, size_t len, uint64_t now)
         const uint8_t *payload;
         if (!bmp_parse_fragment(buf, len, &f, &payload))
             return;
+        bool was_incomplete = bmp_assembler_incomplete(&g_asm);
+        uint32_t previous_id = g_asm.frame_id;
         bmp_asm_result_t res = bmp_assembler_feed(&g_asm, &f, payload);
+        if (was_incomplete && g_asm.frame_id != previous_id)
+            g_frames_abandoned++;                /* the next picture started before this one was whole */
         if (res != BMP_ASM_IGNORED)
             g_last_fragment_ms = now;
         if (res == BMP_ASM_COMPLETE) {
@@ -119,7 +124,10 @@ static void handle_packet(const uint8_t *buf, size_t len, uint64_t now)
     }
 }
 
-/* A picture that stopped growing is repaired by asking for what is missing (a few times) */
+/* A picture that is missing fragments is repaired by asking for them. The first request goes out when the
+ * last fragment arrived (the fragments come in order, so what is missing was lost) or the picture stopped
+ * growing. Further requests wait until the repair had time to arrive and nothing is coming in any more:
+ * asking again while the first repair is still on its way gets every fragment sent twice. */
 static void ask_for_missing(uint64_t now)
 {
     if (!bmp_assembler_incomplete(&g_asm))
@@ -130,13 +138,19 @@ static void ask_for_missing(uint64_t now)
     }
     if (g_nack_rounds >= BMP_NACK_MAX_ROUNDS)
         return;
-    /* Ask when the picture stopped growing, or as soon as its last fragment has arrived */
+
     bool stalled = now - g_last_fragment_ms >= BMP_NACK_IDLE_MS;
-    if (!(stalled || bmp_assembler_tail_seen(&g_asm)) || now - g_last_nack_ms < BMP_NACK_REPEAT_MS)
-        return;
+    if (g_nack_rounds == 0) {
+        if (!(stalled || bmp_assembler_tail_seen(&g_asm)))
+            return;
+    } else {
+        uint64_t wait = BMP_NACK_REPEAT_BASE_MS + (uint64_t)BMP_NACK_REPEAT_PER_FRAGMENT_MS * g_last_nack_missing;
+        if (!stalled || now - g_last_nack_ms < wait)
+            return;
+    }
 
     uint8_t missing[16], pkt[BMP_NACK_SIZE];
-    bmp_assembler_missing(&g_asm, missing);
+    g_last_nack_missing = bmp_assembler_missing(&g_asm, missing);
     bmp_write_nack(pkt, g_asm.frame_id, missing);
     send_to_cc3dsfs(pkt, sizeof(pkt));
     g_nack_rounds++;
@@ -176,7 +190,8 @@ void mirror_start(const uint8_t ip[4])
     g_have_frame = false;
     g_frame_new = false;
     g_fps = g_frames_this_sec = 0;
-    g_packets_rx = g_frames_done = g_nacks_sent = g_send_errors = 0;
+    g_packets_rx = g_frames_done = g_frames_abandoned = g_nacks_sent = g_send_errors = 0;
+    g_last_nack_missing = 0;
     g_nack_rounds = 0;
     g_nack_frame_id = 0;
     bmp_assembler_init(&g_asm);
@@ -273,6 +288,7 @@ void mirror_get_status(mirror_status_t *out)
     out->image_ready = g_have_frame && out->state == MIRROR_SENDING;
     out->packets_rx = g_packets_rx;
     out->frames_done = g_frames_done;
+    out->frames_abandoned = g_frames_abandoned;
     out->nacks_sent = g_nacks_sent;
     out->send_errors = g_send_errors;
 }
