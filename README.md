@@ -61,26 +61,26 @@ really sent in the last second.
 
 ## Consolizer (cc3dsfs): bottom screen
 
-Turn *Consolizer (cc3dsfs)* on, enter the IP address of the PC that runs cc3dsfs, and connect. **There is
-nothing to set up for this 3DS in cc3dsfs**: the first 3DS that connects while no other slave is connected
-becomes the "3DS slave console" and its address is written to cc3dsfs's setting (and saved). To use another
-3DS, turn the first one's redirection off; after a few seconds the next one that connects takes over.
-(cc3dsfs: Input Redirection menu -> *Auto Slave IP* turns this off, *3DS Slave IP Address* sets it by hand.)
+Turn *Consolizer (cc3dsfs)* on, enter the IP address of the PC that runs cc3dsfs, and connect. **This 3DS is
+the only switch**: nothing has to be enabled or set up in cc3dsfs.
 
-The bottom screen then shows the picture of the target's bottom screen that cc3dsfs sends, instead of plain
-white, so you can see where to touch. Touches are forwarded as always. Without it, or whenever cc3dsfs isn't
-sending, the bottom screen is white.
-
-* In cc3dsfs: Input Redirection menu -> *Enable Bottom Screen Mirror* and *Sending Time* (1 to 5000 ms).
-  Nothing is sent until this 3DS asks for it.
-* **Turning the mirror on pauses cc3dsfs's own input sending** (its settings are kept, and its virtual mouse
-  keeps working). Luma applies every packet it receives, from any sender, and every packet holds the whole
-  controller state, so two senders aimed at the same target overwrite each other (buttons go on, off, on,
-  off while you hold them). This 3DS then sends its inputs straight to the target.
-* If the mirror is off in cc3dsfs but cc3dsfs sends inputs and this 3DS is its slave, the inputs go through
-  cc3dsfs instead (shown as *Inputs via Consolizer*) and are merged with its own.
-* The top screen says what is going on: contacting, no response, sending is off in cc3dsfs, this 3DS is not
-  the slave, no 3DS video, and the picture rate.
+* The first 3DS that connects while no other slave is connected becomes the "3DS slave console"; its address is
+  written to cc3dsfs's setting (and saved). Several 3DS units can share one cc3dsfs: turn one off (stop the
+  redirection, or close the app) and the next one that connects takes over at once. A unit that just vanishes
+  (battery, Wi-Fi) is given up after a few seconds. (cc3dsfs: Input Redirection menu -> *Auto Slave IP* turns
+  this off, *3DS Slave IP Address* sets the address by hand.)
+* While this 3DS is connected, **cc3dsfs pauses its own input redirection** (its settings are kept and its
+  virtual mouse keeps working), because Luma applies every packet it receives from any sender, and every packet
+  holds the whole controller state: two senders aimed at the same target overwrite each other (buttons go on,
+  off, on, off while you hold them). This 3DS sends its inputs straight to the target. When this 3DS stops, it
+  says goodbye and cc3dsfs takes its own inputs back immediately: you can use the controller connected to the
+  PC again without opening any menu.
+* The bottom screen shows the picture of the target's bottom screen that cc3dsfs sends, instead of plain white,
+  so you can see where to touch. Touches are forwarded as always. Without it, or whenever cc3dsfs isn't
+  sending, the bottom screen is white.
+* cc3dsfs has one more setting for this: *Sending Time* (1 to 5000 ms).
+* The top screen says what is going on: contacting, no response, another 3DS is the slave, no 3DS video, and the
+  picture rate.
 * Ports: this 3DS uses UDP **4951**, cc3dsfs uses UDP **4952**. Allow them through the PC firewall.
 * The picture is 320x240 RGB565 (153600 bytes) in 128 fragments. A 3DS drops datagrams that arrive faster
   than it can read them, so cc3dsfs starts at about 0.8 MB/s (a picture takes about 0.2 s) and the 3DS asks for
@@ -102,14 +102,19 @@ Protocol: `source/mirror_proto.h` (identical to `include/BottomMirrorProtocol.h`
 ## Circle Pad Pro / New 3DS
 
 * **New 3DS / New 2DS XL:** ZL, ZR and the C-Stick are built in and always sent.
-* **Old 3DS / 2DS:** the app starts the `ir:rst` service itself (libctru only does this on
-  New 3DS). That makes the console talk to an attached Circle Pad Pro / Loopy-style board over
-  infrared, so its ZL, ZR and right stick are read and sent. The link is made when the service starts, so
-  until a Circle Pad Pro answers, the service is restarted every 3 seconds, so that one attached after the
-  app started can be picked up. (This is untested on hardware: if it doesn't work, attach the Circle Pad Pro
-  before starting the app and tell me what the C-Stick line shows.)
-  The status says *connected* once the console reports data from it ("searching" before that), and a line
-  with the live C-Stick values and ZL/ZR state shows what is being read.
+* **Old 3DS / 2DS:** a Circle Pad Pro (or compatible) provides the right stick, ZL, ZR and a second **R** button,
+  which counts as the R button of the console. The console only talks to it when asked over infrared, so the app
+  does what games do (`cpp_iru.c`, `cpp_proto.c`): it opens a connection to the pad through the `ir:USER`
+  service, sends the request that starts polling (this is the "signal that the pro controller buttons are
+  available"), and reads the pad's reports (two 12-bit stick values plus the button bits) from the
+  service's shared memory. If no pad answers, it hangs up and tries again every few seconds, so one attached
+  after the app started is found. A pad that stops answering reads as released, never as stuck.
+  (`ir:rst`, which I used in an earlier version, is the New 3DS's built-in C-Stick; it does not carry the pad.)
+
+  The protocol comes from the Citra / Azahar emulators' implementation of `ir:USER` and of the pad (written from
+  traces of real consoles). **It has not been tried against a real Circle Pad Pro yet.** The connected screen
+  shows what is happening: the pad state, the live stick/ZL/ZR/R values, and a line `ir:USER <last failed step>
+  <result code> try <n> reports <n>` that is the first thing to look at if it doesn't connect.
 
 ZL/ZR/C-Stick travel in the `cpp` word of the packet: header byte `0x81`, ZR = bit 9, ZL = bit 10,
 rotated stick values in the upper 16 bits, exactly as cc3dsfs does. Idle value: `0x80800081`.
@@ -136,34 +141,35 @@ All run on a PC (no 3DS toolchain needed). From the `tests` folder:
 g++ -O2 -I../source test_packet.cpp -x c ../source/packet.c -o test_packet -lm && ./test_packet
 gcc -O2 -I../source test_policy.c ../source/packet.c -o test_policy -lm && ./test_policy
 gcc -O2 -I../source test_mirror.c ../source/mirror_assembler.c -o test_mirror && ./test_mirror
+gcc -O2 -I../source test_cpp.c ../source/cpp_proto.c -o test_cpp && ./test_cpp
 ```
 
 * `test_packet`: the encoder against the original cc3dsfs functions (excerpt in `cc3dsfs_ref.inc`) on
   millions of random inputs, the motion byte layout and the gyro axis round trip through Luma's receive code.
 * `test_policy`: when packets are sent (nothing while idle, buttons never delayed, rate limit, motion keep-alive).
+* `test_cpp`: the Circle Pad Pro protocol: report decoding, packet framing, the shared-memory ring (against a
+  simulation of the service's writer, including wrap-around, a full ring, bad packets), axis scaling.
 * `test_mirror`: the mirror protocol, frame reassembly (shuffled, duplicated, lost and wrapped fragments),
-  repair requests, input packets and the rotation into the 3DS framebuffer layout.
-* `test_mirror_net`: the real `mirror.c` talking over UDP to a fake cc3dsfs that loses packets (0, 5, 20%,
+  repair requests, the goodbye packet and the rotation into the 3DS framebuffer layout.
+* `test_mirror_net`: (includes the goodbye) the real `mirror.c` talking over UDP to a fake cc3dsfs that loses packets (0, 5, 20%,
   and pictures sent back to back), checking that every picture shown is exactly the one that was sent:
   `gcc -O2 -Itests/shim -Isource tests/test_mirror_net.c source/mirror.c source/mirror_assembler.c -o test_mirror_net`
   (from the project folder; `shim/3ds.h` stands in for libctru's clock).
 
 ## Known limitations
 
-* Not yet run on real hardware. The packet, send-policy and mirror logic is tested on a PC and the
-  3DS code compiles cleanly against libctru's headers, but it has not been linked with devkitARM or run
-  on a console. Timing-sensitive parts (the receiver thread on the second core, how fast the Wi-Fi takes
-  the pictures) can only be judged on real consoles.
+* The packet, send-policy, mirror and Circle Pad Pro logic is tested on a PC, and the 3DS code compiles cleanly
+  against libctru's headers, but it has not been linked with devkitARM here. The `ir:USER` calls that talk
+  to a real Circle Pad Pro are written from the emulators' implementation of that service and have never run
+  against the real thing; how fast the Wi-Fi takes the pictures can also only be judged on real consoles.
 * Luma applies every packet it receives, from any sender. Two programs sending to the same target (for
-  example cc3dsfs and this app, with the Consolizer option off) will fight over the buttons. Use the
-  Consolizer option so cc3dsfs merges them.
+  example cc3dsfs and this app) fight over the buttons. That is why cc3dsfs pauses its own input redirection
+  while this app is connected to it as the Consolizer; without the Consolizer option the two would compete.
 * Luma's receive loop handles one packet per iteration, so a slow target can fall behind any sender.
 * Stick scaling: raw values are normalised with `IR_CPAD_RANGE` (156) and `IR_CSTICK_RANGE`
   (145) in `source/packet.h`. If the target never reaches full deflection, lower the value.
 * One deliberate difference from cc3dsfs: its C-Stick clamp returns 0 instead of 255 at the
   extreme corner of the stick range; this client saturates correctly. All other values are identical.
-* Circle Pad Pro detection (`connected` / `not detected`) is a heuristic used for the status
-  line only; it does not change what is sent.
 
 ## License
 

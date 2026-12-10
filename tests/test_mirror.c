@@ -45,11 +45,11 @@ int main(void)
     CHECK(memcmp(req, "IRBS\x01\x01\0\0", 8) == 0, "request header bytes");
     CHECK(!bmp_parse_request(req, sizeof(req) - 1, &nonce), "short request rejected");
 
-    uint8_t rep[BMP_REPLY_SIZE]; bmp_reply_t r = { 7, BMP_STATE_SENDING, BMP_REPLY_FLAG_RELAY, 250, 320, 240 }, r2;
+    uint8_t rep[BMP_REPLY_SIZE]; bmp_reply_t r = { 7, BMP_STATE_SENDING, 0, 250, 320, 240 }, r2;
     bmp_write_reply(rep, &r);
     CHECK(bmp_parse_reply(rep, sizeof(rep), &r2) && r2.nonce == 7 && r2.state == 1 && r2.interval_ms == 250 &&
-          r2.width == 320 && r2.height == 240 && r2.flags == BMP_REPLY_FLAG_RELAY, "reply");
-    CHECK(rep[13] == 1, "relay flag is byte 13");
+          r2.width == 320 && r2.height == 240 && r2.flags == 0, "reply");
+    CHECK(rep[12] == BMP_STATE_SENDING && rep[13] == 0, "state byte 12, reserved byte 13");
     CHECK(!bmp_parse_reply(req, sizeof(req), &r2), "request is not a reply");
     rep[0] = 'X';
     CHECK(!bmp_parse_reply(rep, sizeof(rep), &r2), "bad magic rejected");
@@ -124,15 +124,15 @@ int main(void)
     CHECK(!bmp_assembler_incomplete(a), "a complete frame is not incomplete");
     CHECK(bmp_assembler_missing(a, missing) == 0, "nothing missing once complete");
 
-    /* INPUT packets */
-    uint8_t frame36[36], wire[BMP_INPUT_SIZE_MAX]; const uint8_t *fp; size_t fs; uint32_t seq = 0;
-    for (int i = 0; i < 36; i++) frame36[i] = (uint8_t)(i * 3 + 1);
-    size_t wl = bmp_write_input(wire, 77, frame36, 36);
-    CHECK(wl == 48 && bmp_parse_input(wire, wl, &seq, &fp, &fs) && seq == 77 && fs == 36 && memcmp(fp, frame36, 36) == 0, "input 36");
-    wl = bmp_write_input(wire, 78, frame36, 20);
-    CHECK(wl == 32 && bmp_parse_input(wire, wl, &seq, &fp, &fs) && seq == 78 && fs == 20 && memcmp(fp, frame36, 20) == 0, "input 20");
-    CHECK(!bmp_parse_input(wire, 31, &seq, &fp, &fs), "short input rejected");
-    CHECK(bmp_packet_type(wire, wl) == BMP_TYPE_INPUT, "input type");
+    /* BYE */
+    uint8_t byepkt[BMP_BYE_SIZE]; uint32_t bn = 0;
+    CHECK(bmp_write_bye(byepkt, 0xCAFE) == BMP_BYE_SIZE && bmp_parse_bye(byepkt, sizeof(byepkt), &bn) && bn == 0xCAFE, "bye round trip");
+    CHECK(bmp_packet_type(byepkt, sizeof(byepkt)) == BMP_TYPE_BYE, "bye type");
+    CHECK(!bmp_parse_bye(byepkt, sizeof(byepkt) - 1, &bn), "short bye rejected");
+    CHECK(!bmp_parse_bye(req, sizeof(req), &bn), "request is not a bye");
+    CHECK(!bmp_parse_request(byepkt, sizeof(byepkt), &bn), "bye is not a request");
+    byepkt[5] = 6;
+    CHECK(bmp_packet_type(byepkt, sizeof(byepkt)) == 0, "unknown type rejected");
 
     /* rotation: pixel (x,y) of the upright image lands at dst[x*240 + 239-y] */
     static uint16_t dst[BMP_WIDTH * BMP_HEIGHT];

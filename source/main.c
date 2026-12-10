@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 
 #include "config.h"
+#include "cpp_iru.h"
 #include "mirror.h"
 #include "packet.h"
 #include "send_policy.h"
@@ -36,7 +37,6 @@
 #define MOTION_KEEPALIVE_MS   200     /* Luma gives the sensors back to the real hardware after 500 ms of silence */
 #define UI_REFRESH_MS         100
 #define DIAG_REFRESH_MS       500     /* the counters on screen change this often (each change is text to draw) */
-#define CPP_RESCAN_MS         3000    /* Old 3DS: re-start the IR service this often until a Circle Pad Pro answers */
 
 #define STOP_COMBO            (KEY_DUP | KEY_L | KEY_START)
 #define HOME_COMBO            (KEY_L | KEY_R | KEY_START)   /* forwarded as the HOME button */
@@ -58,11 +58,8 @@ typedef enum { ST_SETUP, ST_CONNECTED } app_state_t;
 enum { ITEM_TARGET_IP = 0, ITEM_CONSOLIZER, ITEM_CONSOLIZER_IP, ITEM_COUNT };
 
 static bool g_is_new3ds  = false;
-static bool g_irrst_ok   = false;   /* we started ir:rst ourselves (Old 3DS/2DS) */
-static bool g_cpp_seen   = false;   /* Circle Pad Pro data is arriving (latched) */
-static u64  g_cpp_rescan_tick = 0;
-static int  g_dbg_cs_x, g_dbg_cs_y; /* last C-Stick / CPP values read, shown on screen */
-static bool g_dbg_zl, g_dbg_zr;
+static int  g_dbg_cs_x, g_dbg_cs_y; /* last C-Stick / Circle Pad Pro values read, shown on screen */
+static bool g_dbg_zl, g_dbg_zr, g_dbg_r;
 
 /* Counters shown on the connected screen: they say whether packets leave this console */
 static u32  g_tx_total, g_tx_eagain, g_tx_errors;
@@ -258,7 +255,7 @@ static void build_setup_screen(const ir_config_t *cfg, int item, const int oct[2
 }
 
 static void build_connected_screen(const ir_config_t *cfg, u32 pps, bool wifi_ok, int send_errors,
-                                   int last_errno, const mirror_status_t *ms, const mirror_status_t *diag, bool relay)
+                                   int last_errno, const mirror_status_t *ms, const mirror_status_t *diag)
 {
     ui_begin();
 
@@ -269,12 +266,9 @@ static void build_connected_screen(const ir_config_t *cfg, u32 pps, bool wifi_ok
     else
         ui_center(4, C_GOOD, "Connected");
 
-    if (relay)
-        ui_center(6, C_WHITE, "Inputs via Consolizer %u.%u.%u.%u", cfg->consolizer_ip[0], cfg->consolizer_ip[1],
-                  cfg->consolizer_ip[2], cfg->consolizer_ip[3]);
-    else
-        ui_center(6, C_WHITE, "Target: %u.%u.%u.%u:%u", cfg->ip[0], cfg->ip[1], cfg->ip[2], cfg->ip[3], IR_PORT);
-    ui_center(7, C_DIM, relay ? "(cc3dsfs merges them with its own and sends them on)" : "(sent straight to the target)");
+    ui_center(6, C_WHITE, "Target: %u.%u.%u.%u:%u", cfg->ip[0], cfg->ip[1], cfg->ip[2], cfg->ip[3], IR_PORT);
+    if (cfg->consolizer && ms->state == MIRROR_SENDING)
+        ui_center(7, C_DIM, "(cc3dsfs has paused its own inputs)");
 
     ui_center(9, C_WHITE, "Packets sent: %lu /s", (unsigned long)pps);
     ui_center(10, C_DIM, "(only sent when an input changes)");
@@ -283,14 +277,25 @@ static void build_connected_screen(const ir_config_t *cfg, u32 pps, bool wifi_ok
 
     if (g_is_new3ds) {
         ui_center(13, C_DIM, "New 3DS: ZL / ZR / C-Stick built in");
-    } else if (!g_irrst_ok) {
-        ui_center(13, C_WARN, "Circle Pad Pro unavailable (ir:rst failed)");
     } else {
-        ui_center(13, g_cpp_seen ? C_GOOD : C_DIM, "Circle Pad Pro: %s",
-                  g_cpp_seen ? "connected" : "searching (plug it in any time)");
+        cppiru_status_t cpp;
+        cppiru_get(&cpp);
+        switch (cpp.state) {
+        case CPPIRU_CONNECTED:
+            ui_center(13, C_GOOD, "Circle Pad Pro: connected");
+            break;
+        case CPPIRU_NO_SERVICE:
+            ui_center(13, C_BAD, "Circle Pad Pro: ir:USER not available");
+            break;
+        default:
+            ui_center(13, C_DIM, "Circle Pad Pro: searching (try 'on' on the pad)");
+            break;
+        }
+        ui_center(16, cpp.result ? C_WARN : C_DIM, "ir:USER %s %08lX  try %u  reports %u", cpp.step, (unsigned long)cpp.result,
+                  cpp.attempts, cpp.stats.reports);
     }
-    ui_center(14, C_DIM, "C-Stick %d,%d   ZL %s   ZR %s", g_dbg_cs_x, g_dbg_cs_y, g_dbg_zl ? "on" : "-",
-              g_dbg_zr ? "on" : "-");
+    ui_center(14, C_DIM, "C-Stick %d,%d   ZL %s   ZR %s   R %s", g_dbg_cs_x, g_dbg_cs_y, g_dbg_zl ? "on" : "-",
+              g_dbg_zr ? "on" : "-", g_dbg_r ? "on" : "-");
     ui_center(15, C_DIM, "Motion (accel + gyro): %s", cfg->motion ? "sending raw" : "off");
 
     if (cfg->consolizer) {
@@ -316,13 +321,9 @@ static void build_connected_screen(const ir_config_t *cfg, u32 pps, bool wifi_ok
             style = C_BAD;
             snprintf(text, sizeof(text), "Consolizer: could not open port %u", BMP_IMAGE_PORT);
             break;
-        case MIRROR_DISABLED:
-            style = C_WARN;
-            snprintf(text, sizeof(text), "Consolizer: image sending is off in cc3dsfs");
-            break;
         case MIRROR_IP_MISMATCH:
             style = C_WARN;
-            snprintf(text, sizeof(text), "Consolizer: this 3DS is not its slave IP");
+            snprintf(text, sizeof(text), "Consolizer: another 3DS is the slave");
             break;
         case MIRROR_NO_VIDEO:
             style = C_WARN;
@@ -360,21 +361,13 @@ static int net_open(const uint8_t ip[4], struct sockaddr_in *addr)
     return s;
 }
 
-/* Send the idle frame a few times so the target releases everything we held. When the inputs go
- * through cc3dsfs, it gets the idle frame (as an INPUT packet) and drops our buttons. */
-static void net_send_neutral(int sock, const struct sockaddr_in *target, const struct sockaddr_in *hub, bool relay,
-                             u32 *sequence)
+/* Send the idle frame a few times so the target releases everything we held. */
+static void net_send_neutral(int sock, const struct sockaddr_in *target)
 {
     uint8_t frame[IR_FRAME_SIZE];
-    uint8_t wire[BMP_INPUT_SIZE_MAX];
     ir_build_neutral(frame);
     for (int i = 0; i < 3; i++) {
-        if (relay) {
-            size_t n = bmp_write_input(wire, (*sequence)++, frame, sizeof(frame));
-            sendto(sock, wire, n, 0, (const struct sockaddr *)hub, sizeof(*hub));
-        } else {
-            sendto(sock, frame, sizeof(frame), 0, (const struct sockaddr *)target, sizeof(*target));
-        }
+        sendto(sock, frame, sizeof(frame), 0, (const struct sockaddr *)target, sizeof(*target));
         svcSleepThread(5 * 1000 * 1000LL);
     }
 }
@@ -383,52 +376,40 @@ static void net_send_neutral(int sock, const struct sockaddr_in *target, const s
 /* Input gathering                                                           */
 /* ------------------------------------------------------------------------- */
 
-/*
- * Old 3DS/2DS: libctru does not start ir:rst on its own, so main() does. That is what makes the
- * console talk to a Circle Pad Pro over infrared and report its ZL/ZR/right stick.
- *
- * Detection: libctru only uses the ir:rst data once its two timestamps differ (that is when the IR
- * module has written something), so "the data is valid" is exactly "a Circle Pad Pro answered".
- *
- * The link is made when the service starts, so a Circle Pad Pro attached afterwards would never be
- * noticed. Until one answers, the service is therefore restarted every few seconds.
- */
-static bool irrst_data_valid(void)
-{
-    if (!irrstSharedMem)
-        return false;
-    u32 id = irrstSharedMem[4];
-    if (id > 7)
-        id = 7;
-    if (id != 0)
-        return true;
-    s64 tick0 = *((vu64 *)&irrstSharedMem[0]);
-    s64 tick1 = *((vu64 *)&irrstSharedMem[2]);
-    return !(tick0 == tick1 || tick0 < 0 || tick1 < 0);
-}
-
-static void poll_cpp_link(bool cpp_input_seen, u64 now)
-{
-    if (g_cpp_seen)
-        return;
-    if (cpp_input_seen || (g_irrst_ok && irrst_data_valid())) {
-        g_cpp_seen = true;
-        return;
-    }
-    if (now - g_cpp_rescan_tick >= ms_to_ticks(CPP_RESCAN_MS)) {
-        g_cpp_rescan_tick = now;
-        irrstExit();
-        g_irrst_ok = R_SUCCEEDED(irrstInit());
-    }
-}
-
 static size_t build_packet(uint8_t out[IR_MOTION_FRAME_SIZE], u32 held, u32 *suppress,
-                           bool with_motion, u64 now)
+                           bool with_motion)
 {
     /* Keys that were already down when we connected (e.g. the A used to confirm)
      * stay masked until released, so they are not forwarded to the target. */
     u32 keys = held & ~(*suppress);
     *suppress &= held;
+
+    /* Right stick, ZL and ZR. New 3DS: built in (ir:rst; libctru merges ZL/ZR into the key mask).
+     * Old 3DS/2DS: a Circle Pad Pro, read over infrared by cpp_iru.c. Its own R button counts as the R button
+     * of the console. A pad that stopped answering reads as released, never as stuck. */
+    circlePosition cs = { 0, 0 };
+    bool zl = false, zr = false;
+    if (g_is_new3ds) {
+        irrstCstickRead(&cs);
+        zl = (keys & KEY_ZL) != 0;
+        zr = (keys & KEY_ZR) != 0;
+    } else {
+        cppiru_status_t pad;
+        cppiru_get(&pad);
+        if (pad.state == CPPIRU_CONNECTED && pad.have_report) {
+            cs.dx = (s16)cpp_scale_axis(pad.report.x, (int)IR_CSTICK_RANGE);
+            cs.dy = (s16)cpp_scale_axis(pad.report.y, (int)IR_CSTICK_RANGE);
+            zl = pad.report.zl;
+            zr = pad.report.zr;
+            if (pad.report.r)
+                keys |= KEY_R;
+        }
+    }
+    g_dbg_cs_x = cs.dx;
+    g_dbg_cs_y = cs.dy;
+    g_dbg_zl = zl;
+    g_dbg_zr = zr;
+    g_dbg_r = (keys & KEY_R) != 0 && !g_is_new3ds;
 
     /* L + R + Start = HOME on the target (the real HOME button belongs to this console).
      * Once the combo is pressed, L/R/Start stay hidden from the target until all three are
@@ -461,22 +442,10 @@ static size_t build_packet(uint8_t out[IR_MOTION_FRAME_SIZE], u32 held, u32 *sup
     in.cpad_x = cp.dx;
     in.cpad_y = cp.dy;
 
-    /* ZL/ZR/C-Stick: built in on New 3DS, Circle Pad Pro on Old 3DS/2DS.
-     * Both reach us through ir:rst (libctru merges ZL/ZR into the key mask). */
-    circlePosition cs = { 0, 0 };
-    if (g_is_new3ds || g_irrst_ok)
-        irrstCstickRead(&cs);
     in.cstick_x = cs.dx;
     in.cstick_y = cs.dy;
-    in.zl = (keys & KEY_ZL) != 0;
-    in.zr = (keys & KEY_ZR) != 0;
-    g_dbg_cs_x = cs.dx;
-    g_dbg_cs_y = cs.dy;
-    g_dbg_zl = in.zl;
-    g_dbg_zr = in.zr;
-
-    if (!g_is_new3ds)
-        poll_cpp_link(in.zl || in.zr || cs.dx != 0 || cs.dy != 0, now);
+    in.zl = zl;
+    in.zr = zr;
 
     if (!with_motion)
         return ir_build_packet(out, &in, NULL);
@@ -564,10 +533,9 @@ int main(int argc, char **argv)
     aptHookCookie apt_cookie;
     aptHook(&apt_cookie, apt_hook_cb, NULL);
 
-    /* Old 3DS/2DS: start the IR service so a Circle Pad Pro is polled (see poll_cpp_link). */
+    /* Old 3DS/2DS: talk to a Circle Pad Pro through ir:USER (New 3DS has its C-Stick built in) */
     if (!g_is_new3ds)
-        g_irrst_ok = R_SUCCEEDED(irrstInit());
-    g_cpp_rescan_tick = svcGetSystemTick();
+        cppiru_init();
 
     ir_config_t cfg;
     config_load(&cfg);
@@ -588,11 +556,8 @@ int main(int argc, char **argv)
         snprintf(msg, sizeof(msg), "Network init failed");
 
     int  sock = -1;
-    struct sockaddr_in target, hub;             /* the 3DS that is controlled / cc3dsfs */
+    struct sockaddr_in target;                  /* the 3DS that is controlled */
     memset(&target, 0, sizeof(target));
-    memset(&hub, 0, sizeof(hub));
-    u32  input_sequence = 0;
-    bool relay = false;                         /* inputs go to cc3dsfs instead of the target */
 
     sender_state_t snd;
     memset(&snd, 0, sizeof(snd));
@@ -624,6 +589,9 @@ int main(int argc, char **argv)
         const u32 down = hidKeysDown();
         const u32 rep  = hidKeysDownRepeat();
         u64 now = svcGetSystemTick();
+
+        if (!g_is_new3ds)
+            cppiru_update();                      /* cheap while nothing happens */
 
         if (g_need_refresh) {
             g_need_refresh = false;
@@ -661,19 +629,12 @@ int main(int argc, char **argv)
                         if (sock < 0) {
                             snprintf(msg, sizeof(msg), "Could not open socket (%s)", strerror(errno));
                         } else {
-                            memset(&hub, 0, sizeof(hub));
-                            hub.sin_family = AF_INET;
-                            hub.sin_port = htons(BMP_CONTROL_PORT);
-                            memcpy(&hub.sin_addr.s_addr, cfg.consolizer_ip, 4);
-
                             state = ST_CONNECTED;
                             suppress = held;           /* don't forward the confirming A */
-                            g_cpp_seen = false;
                             g_tx_total = g_tx_eagain = g_tx_errors = 0;
                             pps = sent_this_sec = 0;
                             send_errors = 0;
                             sec_start = now;
-                            relay = false;
                             snd.have_last = false;     /* first packet goes out right away */
                             msg[0] = 0;
                             memset(&ms, 0, sizeof(ms));
@@ -687,7 +648,7 @@ int main(int argc, char **argv)
             }
         } else { /* ST_CONNECTED */
             if ((held & STOP_COMBO) == STOP_COMBO) {
-                net_send_neutral(sock, &target, &hub, relay, &input_sequence);
+                net_send_neutral(sock, &target);
                 close(sock);
                 sock = -1;
                 mirror_stop();
@@ -708,31 +669,17 @@ int main(int argc, char **argv)
                     }
                 }
 
-                bool want_relay = cfg.consolizer && ms.relay;
-                if (want_relay != relay) {
-                    relay = want_relay;
-                    snd.have_last = false;             /* the new destination needs the full state */
-                    dirty = true;
-                }
                 policy.motion_on = motion_on;
-                policy.keepalive_ms = relay ? BMP_RELAY_KEEPALIVE_MS : cfg.keepalive_ms;
+                policy.keepalive_ms = cfg.keepalive_ms;
 
                 uint8_t pkt[IR_MOTION_FRAME_SIZE];
-                size_t len = build_packet(pkt, held, &suppress, motion_on, now);
+                size_t len = build_packet(pkt, held, &suppress, motion_on);
 
                 if (policy_should_send(&policy, &snd, pkt, len, now)) {
-                    ssize_t r, expected;
-                    if (relay) {
-                        uint8_t wire[BMP_INPUT_SIZE_MAX];
-                        expected = (ssize_t)bmp_write_input(wire, input_sequence, pkt, len);
-                        r = sendto(sock, wire, (size_t)expected, 0, (struct sockaddr *)&hub, sizeof(hub));
-                    } else {
-                        expected = (ssize_t)len;
-                        r = sendto(sock, pkt, len, 0, (struct sockaddr *)&target, sizeof(target));
-                    }
+                    ssize_t r = sendto(sock, pkt, len, 0, (struct sockaddr *)&target, sizeof(target));
+                    ssize_t expected = (ssize_t)len;
                     if (r == expected) {
                         policy_record_sent(&snd, pkt, len, now);
-                        input_sequence++;
                         sent_this_sec++;
                         g_tx_total++;
                         send_errors = 0;
@@ -785,7 +732,7 @@ int main(int argc, char **argv)
             if (state == ST_SETUP)
                 build_setup_screen(&cfg, item, oct, msg);
             else
-                build_connected_screen(&cfg, pps, wifi_ok, send_errors, last_errno, &ms, &ms_diag, relay);
+                build_connected_screen(&cfg, pps, wifi_ok, send_errors, last_errno, &ms, &ms_diag);
             ui_flush();
             last_draw = now;
             dirty = false;
@@ -802,7 +749,7 @@ int main(int argc, char **argv)
 
     /* Leave the target in a clean state. */
     if (sock >= 0) {
-        net_send_neutral(sock, &target, &hub, relay, &input_sequence);
+        net_send_neutral(sock, &target);
         close(sock);
     }
 
@@ -813,8 +760,8 @@ int main(int argc, char **argv)
         HIDUSER_DisableGyroscope();
         HIDUSER_DisableAccelerometer();
     }
-    if (g_irrst_ok)
-        irrstExit();
+    if (!g_is_new3ds)
+        cppiru_exit();
     if (soc_ok)
         socExit();
     free(soc_buf);

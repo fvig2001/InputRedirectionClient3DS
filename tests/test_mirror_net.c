@@ -27,8 +27,9 @@ static uint32_t frame_id;
 static int next_fragment = BMP_FRAGMENTS_PER_FRAME;   /* fragments of the current picture still to send */
 static double next_picture_at, picture_period = 0.3, hold_until;
 static unsigned long sent_fragments, dropped_fragments, resent_fragments;
+static int bye_seen;
 static double loss;
-static uint8_t reply_state = BMP_STATE_SENDING, reply_flags = BMP_REPLY_FLAG_RELAY;
+static uint8_t reply_state = BMP_STATE_SENDING;
 
 static void make_picture(unsigned seed)
 {
@@ -62,9 +63,12 @@ static void pc_step(double t, unsigned *seed)
         if (bmp_parse_request(buf, (size_t)n, &nonce)) {
             slave = from; have_slave = true;
             uint8_t out[BMP_REPLY_SIZE];
-            bmp_reply_t r = { nonce, reply_state, reply_flags, 100, BMP_WIDTH, BMP_HEIGHT };
+            bmp_reply_t r = { nonce, reply_state, 0, 100, BMP_WIDTH, BMP_HEIGHT };
             bmp_write_reply(out, &r);
             sendto(pc, out, sizeof(out), 0, (struct sockaddr *)&from, fl);
+        } else if (bmp_parse_bye(buf, (size_t)n, &nonce)) {
+            bye_seen++;
+            have_slave = false;
         } else if (bmp_parse_nack(buf, (size_t)n, &id, missing)) {
             if (id == frame_id) {
                 int m = 0;
@@ -126,7 +130,7 @@ static void run(double loss_rate, double seconds, unsigned long *pictures, unsig
     }
     mirror_status_t st; mirror_get_status(&st);
     *pictures = taken; *corrupt = bad_frames; *repairs = st.nacks_sent;
-    CHECK(st.relay, "relay flag reaches the 3DS");
+    CHECK(st.state == MIRROR_SENDING, "the 3DS is the slave: %d", st.state);
     mirror_stop();
 }
 
@@ -166,14 +170,14 @@ int main(void)
     picture_period = 0.3;
 
     /* state changes seen by the 3DS */
-    reply_state = BMP_STATE_DISABLED; reply_flags = 0; loss = 0;
+    reply_state = BMP_STATE_IP_MISMATCH; loss = 0;
     const uint8_t ip[4] = { 127, 0, 0, 1 };
     mirror_start(ip);
     have_slave = false;
     double end = now_s() + 1.5; unsigned seed = 1;
     while (now_s() < end) { pc_step(now_s(), &seed); mirror_poll(); usleep(4000); }
     mirror_status_t st; mirror_get_status(&st);
-    CHECK(st.state == MIRROR_DISABLED && !st.relay && !st.image_ready, "disabled state: %d", st.state);
+    CHECK(st.state == MIRROR_IP_MISMATCH && !st.image_ready, "not accepted: %d", st.state);
     mirror_stop();
 
     mirror_start(ip);                            /* nobody answers */
@@ -185,6 +189,17 @@ int main(void)
     mirror_stop();
     mirror_get_status(&st);
     CHECK(st.state == MIRROR_OFF, "off after stop");
+
+    /* mirror_stop() says goodbye */
+    mirror_start(ip);
+    have_slave = false; reply_state = BMP_STATE_SENDING; bye_seen = 0;
+    end = now_s() + 0.4;
+    while (now_s() < end) { pc_step(now_s(), &seed); mirror_poll(); usleep(4000); }
+    CHECK(have_slave, "cc3dsfs heard the 3DS");
+    mirror_stop();
+    end = now_s() + 0.3;
+    while (now_s() < end) { pc_step(now_s(), &seed); usleep(2000); }
+    CHECK(bye_seen >= 1, "goodbye received when stopping (%d)", bye_seen);
 
     printf("%s\n", fails ? "FAILED" : "ALL NETWORK TESTS PASSED");
     return fails != 0;

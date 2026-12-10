@@ -24,7 +24,7 @@ static uint32_t  g_nonce;
 static uint64_t  g_start_ms, g_last_reply_ms, g_last_ping_ms, g_last_open_try_ms;
 static uint64_t  g_last_poll_ms, g_last_rx_ms, g_last_fragment_ms, g_last_nack_ms, g_fps_start_ms;
 
-static uint8_t   g_reply_state, g_reply_flags;
+static uint8_t   g_reply_state;
 static uint16_t  g_reply_interval;
 static bool      g_socket_error;
 static bool      g_have_frame, g_frame_new;
@@ -92,7 +92,6 @@ static void handle_packet(const uint8_t *buf, size_t len, uint64_t now)
             return;
         g_last_reply_ms = now;
         g_reply_state = r.state;
-        g_reply_flags = r.flags;
         g_reply_interval = r.interval_ms;
         if (r.state != BMP_STATE_SENDING)
             g_have_frame = false;            /* don't keep showing an old picture */
@@ -183,8 +182,7 @@ void mirror_start(const uint8_t ip[4])
     g_last_fragment_ms = now;
     g_last_nack_ms = 0;
     g_fps_start_ms = now;
-    g_reply_state = BMP_STATE_DISABLED;
-    g_reply_flags = 0;
+    g_reply_state = BMP_STATE_UNUSED;
     g_reply_interval = 0;
     g_socket_error = false;
     g_have_frame = false;
@@ -200,6 +198,15 @@ void mirror_start(const uint8_t ip[4])
 
 void mirror_stop(void)
 {
+    /* Say goodbye (a few times: it is one datagram) so cc3dsfs takes its own inputs back at once instead of
+     * after the timeout. */
+    if (g_active && g_sock >= 0) {
+        uint8_t bye[BMP_BYE_SIZE];
+        for (int i = 0; i < 3; i++) {
+            bmp_write_bye(bye, ++g_nonce);
+            send_to_cc3dsfs(bye, sizeof(bye));
+        }
+    }
     g_active = false;
     close_socket();
 }
@@ -280,9 +287,7 @@ void mirror_get_status(mirror_status_t *out)
     else if (g_reply_state == BMP_STATE_NO_VIDEO)
         out->state = MIRROR_NO_VIDEO;
     else
-        out->state = MIRROR_DISABLED;
-
-    out->relay = replied && (g_reply_flags & BMP_REPLY_FLAG_RELAY);
+        out->state = MIRROR_WAITING;
     out->fps = g_fps;
     out->interval_ms = g_reply_interval;
     out->image_ready = g_have_frame && out->state == MIRROR_SENDING;
