@@ -45,6 +45,28 @@ Luma3DS *Consolizer* build.
 `config.ini` also has `motion=1` (set `0` to send 20-byte packets only, e.g. for a stock Luma3DS target)
 and `keepalive_ms=0` (see below).
 
+
+## LAN presence discovery (UDP port 4951)
+
+While the app is running, it listens on **UDP port 4951**, including while it is on
+the setup screen (it does not need to be connected to a target 3DS). Send the exact
+ASCII datagram `IR3DS_DISCOVER_V1`; a running client replies with
+`IR3DS_CLIENT_V1`. The endpoint is read-only and does not change input-redirection
+state.
+
+The request/reply is intentionally small and versioned so another device can identify
+this application without sending controller packets. The sample
+[`examples/detect_devices.py`](examples/detect_devices.py) first pings each address,
+then performs this UDP request/reply:
+
+- **slave**: ping replied and the discovery response matched.
+- **master**: ping replied, but no valid discovery response arrived.
+- **not connected**: ping did not reply.
+
+The ping-first classification follows that scheme, so ICMP filtering or a firewall can
+make a reachable device appear as `not connected`. Allow ICMP echo and inbound UDP
+port 4951 on the 3DS/network for the sample to classify reliably.
+
 ## When packets are sent
 
 The client reads the inputs 240 times a second but **only sends a packet when something changed**.

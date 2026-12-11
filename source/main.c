@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 
 #include "config.h"
+#include "discovery.h"
 #include "cpp_iru.h"
 #include "mirror.h"
 #include "packet.h"
@@ -528,6 +529,7 @@ int main(int argc, char **argv)
 
     u32 *soc_buf = (u32 *)memalign(0x1000, SOC_BUFFERSIZE);
     bool soc_ok = soc_buf && R_SUCCEEDED(socInit(soc_buf, SOC_BUFFERSIZE));
+    bool discovery_ok = soc_ok && discovery_init();
     mirror_init();
 
     aptHookCookie apt_cookie;
@@ -592,6 +594,10 @@ int main(int argc, char **argv)
 
         if (!g_is_new3ds)
             cppiru_update();                      /* cheap while nothing happens */
+
+        /* Presence endpoint is active in both setup and connected screens. */
+        if (discovery_ok)
+            discovery_update();
 
         if (g_need_refresh) {
             g_need_refresh = false;
@@ -754,6 +760,8 @@ int main(int argc, char **argv)
     }
 
     mirror_exit();
+    if (discovery_ok)
+        discovery_exit();
     aptUnhook(&apt_cookie);
 
     if (motion_on) {
