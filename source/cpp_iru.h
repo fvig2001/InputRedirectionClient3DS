@@ -2,8 +2,10 @@
  * cpp_iru.h - reads a Circle Pad Pro on an Old 3DS / 2DS through the ir:USER service (see cpp_proto.h).
  *
  * New 3DS has its own C-Stick, ZL and ZR (read through ir:rst, in main.c); this is for the console that has none.
- * Call cppiru_init() once, cppiru_update() every pass of the main loop (it is cheap while nothing happens) and
- * cppiru_get() to look at the result. Everything runs on the calling thread.
+ * The ir:USER transport runs in a dedicated worker thread, following the implementation
+ * used by Red Viper. Call cppiru_init() once, cppiru_update() from the main loop and
+ * cppiru_get() to read the latest calibrated stick and button state. Call cppiru_exit()
+ * before APT suspends the application; initialize it again after wakeup.
  */
 #ifndef CPP_IRU_H
 #define CPP_IRU_H
@@ -23,7 +25,7 @@ typedef enum {
 typedef struct {
     cppiru_state_t state;
     bool           have_report;    /* a report arrived (and is recent) */
-    cpp_report_t   report;         /* the latest one: x/y centred, ZL/ZR/R pressed */
+    cpp_report_t   report;         /* calibrated stick coordinates and ZL/ZR/R pressed */
     const char    *step;           /* the last IPC step that failed (or, while none did, the last one that ran) */
     uint32_t       result;         /* its result code (0 = no failure so far) */
     unsigned       attempts;       /* connection attempts so far */

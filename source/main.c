@@ -61,6 +61,7 @@ enum { ITEM_TARGET_IP = 0, ITEM_CONSOLIZER, ITEM_CONSOLIZER_IP, ITEM_COUNT };
 static bool g_is_new3ds  = false;
 static int  g_dbg_cs_x, g_dbg_cs_y; /* last C-Stick / Circle Pad Pro values read, shown on screen */
 static bool g_dbg_zl, g_dbg_zr, g_dbg_r;
+static volatile bool g_cpp_resume_requested = false;
 
 /* Counters shown on the connected screen: they say whether packets leave this console */
 static u32  g_tx_total, g_tx_eagain, g_tx_errors;
@@ -164,8 +165,17 @@ static void bottom_white(void)
 static void apt_hook_cb(APT_HookType hook, void *param)
 {
     (void)param;
-    if (hook == APTHOOK_ONWAKEUP || hook == APTHOOK_ONRESTORE)
+    if (hook == APTHOOK_ONSUSPEND) {
+        /* ir:USER must be torn down before APT suspends the application. The
+         * reference implementation owns a worker thread and joins it here. */
+        if (!g_is_new3ds)
+            cppiru_exit();
+    } else if (hook == APTHOOK_ONWAKEUP || hook == APTHOOK_ONRESTORE) {
         g_need_refresh = true;
+        /* Reopen ir:USER from the main loop, not from the APT callback. */
+        if (!g_is_new3ds)
+            g_cpp_resume_requested = true;
+    }
 }
 
 static void refresh_screens(bool *bottom_has_image)
@@ -398,8 +408,9 @@ static size_t build_packet(uint8_t out[IR_MOTION_FRAME_SIZE], u32 held, u32 *sup
         cppiru_status_t pad;
         cppiru_get(&pad);
         if (pad.state == CPPIRU_CONNECTED && pad.have_report) {
-            cs.dx = (s16)cpp_scale_axis(pad.report.x, (int)IR_CSTICK_RANGE);
-            cs.dy = (s16)cpp_scale_axis(pad.report.y, (int)IR_CSTICK_RANGE);
+            /* cpp_ref.c applies the pad's calibration, matching Red Viper's cppCircleRead(). */
+            cs.dx = (s16)pad.report.x;
+            cs.dy = (s16)pad.report.y;
             zl = pad.report.zl;
             zr = pad.report.zr;
             if (pad.report.r)
@@ -587,6 +598,10 @@ int main(int argc, char **argv)
 
     while (aptMainLoop()) {
         hidScanInput();
+        if (!g_is_new3ds && g_cpp_resume_requested) {
+            g_cpp_resume_requested = false;
+            cppiru_init();
+        }
         const u32 held = hidKeysHeld();
         const u32 down = hidKeysDown();
         const u32 rep  = hidKeysDownRepeat();
